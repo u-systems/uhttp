@@ -1,1 +1,16 @@
 server
+server.o
+
+# Build artifacts
+*.o
+*.a
+__pycache__/
+*.pyc
+
+# Benchmark scratch
+benchmark/build/
+benchmark/data/raw/
+benchmark/third_party/cache/
+benchmark/third_party/mongoose/
+benchmark/third_party/mhd/
+benchmark/third_party/env.sh
