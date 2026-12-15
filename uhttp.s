@@ -12,7 +12,15 @@
 # Operation
 .equ SOL_SOCKET,            1
 .equ SO_REUSEADDR,          2
+.equ SO_REUSEPORT,         15       # Linux: allow N workers to bind the same port
+
+# Overridable at assembly time, e.g. `as --defsym SERVER_PORT=8081`.
+.ifndef SERVER_PORT
+.equ SERVER_PORT,          80
+.endif
+.ifndef WORKER_CORES
 .equ WORKER_CORES,          4
+.endif
 .equ BACKLOG,            1024
 
 # HTTP
@@ -20,9 +28,27 @@
 .equ READ_TIMEOUT,        500       # 500 ms
 .equ MAX_HEADER_SIZE,    1024       # 1 KB limit
 .equ MAX_BODY_SIZE,      1024       # 1 KB limit
+.equ MAX_CONN,             64       # One connection per request slot
+.ifndef KEEPALIVE_TIMEOUT_MS
+.equ KEEPALIVE_TIMEOUT_MS, 30000    # Drop idle keep-alive connections after 30s
+.endif
 
 # Max size: 2 KB. Remember: req_buffers is 128 KB by default!
 .equ MAX_REQUEST_SIZE, MAX_HEADER_SIZE + MAX_BODY_SIZE
+
+# Linux epoll / socket flags
+.equ EPOLLIN,          0x001
+.equ EPOLLOUT,         0x004
+.equ EPOLLERR,         0x008
+.equ EPOLLHUP,         0x010
+.equ EPOLLRDHUP,       0x2000
+.equ EPOLL_CTL_ADD,    1
+.equ EPOLL_CTL_DEL,    2
+.equ SOCK_NONBLOCK,    0x800
+.equ MSG_DONTWAIT,     0x40
+.equ SO_SNDTIMEO,      21
+.equ SEND_TIMEOUT_S,   10
+.equ EAGAIN_NEG,       -11
 
 # ==============================================================================
 # BSS DATA
@@ -32,11 +58,31 @@
 .align 64
 active_mask: .quad 0                # 64-bit slot tracker (0 = free, 1 = busy)
 
+.align 8
+handler_fn: .quad 0                 # Optional user route handler (http_start_server)
+
 .align 64
 req_structs: .zero (64 * 64)        # 4 KB: 64 cache-line aligned structs
 
 .align 64
 req_buffers: .zero (64 * 2048)      # 128 KB: 64 raw request buffers (2 KB each)
+
+# ------------------------------------------------------------------------------
+# Event-loop state (one private copy per worker process after fork)
+# ------------------------------------------------------------------------------
+.align 64
+conn_len: .zero (MAX_CONN * 2)      # Bytes buffered per connection slot
+
+.align 8
+worker_lfd: .quad 0                 # This worker's listening socket
+worker_epfd: .quad 0                # This worker's epoll instance
+epoll_n: .quad 0                    # Events returned by the last epoll_wait
+epoll_i: .quad 0                    # Current event index
+
+.align 16
+ev_tmp: .zero 16                    # Scratch struct epoll_event
+.align 64
+epoll_events: .zero (MAX_CONN * 12) # struct epoll_event[] (packed, 12 bytes)
 
 # ==============================================================================
 # STRUCTS
@@ -281,8 +327,8 @@ req_buffers: .zero (64 * 2048)      # 128 KB: 64 raw request buffers (2 KB each)
 # ------------------------------------------------------------------------------
 .macro SET_REQ_FLAG flag, base=r12, scr_reg=r10
     .if ((\flag) & ~0x7FFFFFFF)
-        # Bits 31 through 63: load full 64-bit inverted mask into scratch register
-        mov r10, (\flag)
+        # Bits 31 through 63: load full 64-bit mask into scratch register
+        mov \scr_reg, (\flag)
         or qword ptr [\base + REQ_OFF_FLAGS], \scr_reg
     .else
         # Bits 0 through 30: safe to emit direct end
@@ -460,6 +506,8 @@ req_buffers: .zero (64 * 2048)      # 128 KB: 64 raw request buffers (2 KB each)
         .ascii "404 Not Found\r\n"
     .elseif \status == 500
         .ascii "500 Internal Server Error\r\n"
+    .elseif \status == 503
+        .ascii "503 Service Unavailable\r\n"
     .else
         .ascii "200 OK\r\n"
     .endif
@@ -685,7 +733,7 @@ req_buffers: .zero (64 * 2048)      # 128 KB: 64 raw request buffers (2 KB each)
 .section .rodata
 .align 16
 
-DEF_SOCKADDR_IN sockaddr_any, 80, 0, 0, 0, 0
+DEF_SOCKADDR_IN sockaddr_any, SERVER_PORT, 0, 0, 0, 0
 
 # Macro to generate packed status descriptor entries
 .macro STATUS_ENTRY str
@@ -740,6 +788,11 @@ status_lookup_table:
 .equ SYS_FORK,       57
 .equ SYS_EXIT,       60
 .equ SYS_SCHED_SETAFFINITY, 203
+.equ SYS_EPOLL_CREATE1, 291
+.equ SYS_EPOLL_CTL,    233
+.equ SYS_EPOLL_WAIT,   232
+.equ SYS_RECVFROM,      45
+.equ SYS_ACCEPT4,      288
 
 # ==============================================================================
 # CORE SYSCALL MACROS
@@ -813,12 +866,78 @@ status_lookup_table:
     pop r8                              # Restore stack
 .endm
 
+# ------------------------------------------------------------------------------
+# SETSOCKOPT_REUSEPORT sockfd
+# Allows every worker process to bind() the same SERVER_PORT independently.
+# Clobbers: rax, rdi, rsi, rdx, r10, r8, rcx, r11
+# ------------------------------------------------------------------------------
+.macro SETSOCKOPT_REUSEPORT sockfd
+    push 1                              # Value = 1 (enable) on stack
+    mov rdi, \sockfd                    # arg1: sockfd
+    mov rsi, SOL_SOCKET                 # arg2: level (1)
+    mov rdx, SO_REUSEPORT               # arg3: optname (15)
+    mov r10, rsp                        # arg4: optval pointer (&1)
+    mov r8, 4                           # arg5: optlen (sizeof(int) = 4)
+    mov rax, SYS_SETSOCKOPT             # syscall 54
+    syscall
+    pop r8                              # Restore stack
+.endm
+
 .macro SOCKET domain, type, protocol
     SYS3 SYS_SOCKET, \domain, \type, \protocol
 .endm
 
 .macro ACCEPT sockfd, sockaddr_ptr=0, sockaddr_len_ptr=0
     SYS3 SYS_ACCEPT, \sockfd, \sockaddr_ptr, \sockaddr_len_ptr
+.endm
+
+# ------------------------------------------------------------------------------
+# RECV_NB fd, buf, count
+# Non-blocking recvfrom(fd, buf, count, MSG_DONTWAIT, NULL, NULL).
+# Returns number of bytes, 0 on EOF, or -EAGAIN (-11) when no data is queued.
+# Clobbers: rax, rdi, rsi, rdx, r8, r9, r10, r11, rcx
+# ------------------------------------------------------------------------------
+.macro RECV_NB fd, buf, count
+    mov rdi, \fd
+    mov rsi, \buf
+    mov rdx, \count
+    mov r10d, MSG_DONTWAIT
+    xor r8d, r8d
+    xor r9d, r9d
+    mov rax, SYS_RECVFROM
+    syscall
+.endm
+
+# ------------------------------------------------------------------------------
+# EPOLL_CTL epfd, op, fd, event_ptr
+# Clobbers: rax, rdi, rsi, rdx, r10, r11, rcx
+# ------------------------------------------------------------------------------
+.macro EPOLL_CTL epfd, op, fd, event_ptr
+    mov rdi, \epfd
+    mov rsi, \op
+    mov rdx, \fd
+    mov r10, \event_ptr
+    mov rax, SYS_EPOLL_CTL
+    syscall
+.endm
+
+# ------------------------------------------------------------------------------
+# SETSOCKOPT_SNDTIMEO sockfd, seconds=SEND_TIMEOUT_S
+# Bounds blocking writes so one slow client cannot stall a worker forever.
+# Clobbers: rax, rdi, rsi, rdx, r8, r10, r11, rcx
+# ------------------------------------------------------------------------------
+.macro SETSOCKOPT_SNDTIMEO sockfd, seconds=SEND_TIMEOUT_S
+    sub rsp, 16
+    mov qword ptr [rsp], \seconds       # struct timeval { tv_sec }
+    mov qword ptr [rsp + 8], 0          #                  { tv_usec }
+    mov rdi, \sockfd
+    mov rsi, SOL_SOCKET
+    mov rdx, SO_SNDTIMEO
+    mov r10, rsp
+    mov r8, 16
+    mov rax, SYS_SETSOCKOPT
+    syscall
+    add rsp, 16
 .endm
 
 # Use DEF_SOCKADDR_IN to define sockaddr_obj
@@ -854,99 +973,38 @@ status_lookup_table:
 # ==============================================================================
 
 .section .text
-.global _start
 .global http_init
+.global http_start_server
+.global http_read_request
+.global http_send_response
 
+# ------------------------------------------------------------------------------
+# _start: standalone entry point. Uses the built-in static file handler.
+# Assemble with `--defsym UHTTP_NO_START=1` to omit it and link uhttp as a
+# library into a program that provides its own entry point (e.g. benchmarks).
+# ------------------------------------------------------------------------------
+.ifndef UHTTP_NO_START
+.global _start
 _start:
-    call worker_event_loop
+    xor edi, edi                        # handler = NULL -> default file server
+    call http_start_server
+    # http_start_server never returns
+.endif
 
-worker_event_loop:
-    # Clear r15 (64-bit free-list for ring buffer)
-    xor r15d, r15d
+# ------------------------------------------------------------------------------
+# http_start_server(void (*handler)(http_request *req, char *wire, int fd))
+# Stores an optional route handler and enters the worker/accept loop.
+# A NULL handler selects the built-in zero-copy file server.
+# ------------------------------------------------------------------------------
+http_start_server:
+    mov [rip + handler_fn], rdi
+    jmp http_init
 
-    # Create socket (r12 = server fd)
-    SOCKET AF_INET, SOCK_STREAM, 0
-    mov r12, rax
-
-    # Allow immediate rebinding even if in TIME_WAIT
-    SETSOCKOPT_REUSEADDR r12
-
-    # Bind & listen to 0.0.0.0
-    BIND r12, sockaddr_any
-    LISTEN r12
-
-    # 1. Accept connection (r13 = client fd)
-    ACCEPT r12
-    mov r13, rax
-
-    # 2. Claim slot (0..63)
-    call claim_slot
-    cmp rax, -1
-    je .Lfailed
-    mov r14d, eax
-
-    # 3. Resolve struct and wire buffer from slot_id
-    call get_slot_ptrs                  # rax = req_struct, rdx = wire_buf
-    mov r15, rdx                        # Stash wire_buf in r15 across calls
-
-    # 4. Read HTTP request
-    mov rdi, rax                        # rdi = struct pointer
-    mov rsi, rdx                        # rsi = wire buffer
-    mov edx, r13d                       # edx = client socket fd
-    call http_read_request
-
-    # Stash URI offset and length into callee-preserved registers
-    movzx ebx, word ptr [rdi + REQ_OFF_URI_OFF] # URI start offset
-    movzx r14d, word ptr [rdi + REQ_OFF_URI_LEN] # URI length
-
-    # Open file: open(r15 + uri_off, O_RDONLY)
-    # (Use [r15 + rbx + 1] if you want relative paths like 'etc/passwd')
-    # 1. Point rdi to start of URI in the wire buffer
-    lea rdi, [r15 + rbx]
-
-    # 2. In-place null-terminate using two registers ([base + index])
-    mov byte ptr [rdi + r14], 0
-
-    # 3. open(rdi, O_RDONLY)
-    xor esi, esi
-    mov eax, 2
-    syscall
-
-    test eax, eax
-    js .Lfailed
-    mov r12d, eax                       # r12d = file fd
-
-    # 4. sys_fstat(fd, statbuf) to obtain exact byte size
-    sub rsp, 144                        # struct stat is 144 bytes on x86-64
-    FSTAT r12d, rsp
-
-    mov r14, [rsp + 48]                 # st_size is located at offset 48
-    add rsp, 144                        # Clean up stat buffer
-
-    # 5. Send headers with exact Content-Length, then stream the file
-    HTTP_ALLOC
-    HTTP_WRITE_STATUS_LINE 200, 11
-    HTTP_WRITE_HEADER_KV "Server", "uhttp"
-    HTTP_WRITE_HEADER_KV "Content-Type", "text/plain"
-    HTTP_SEND_FILE r13, r12, r14
-    HTTP_DEALLOC
-
-    # 6. Close both sock_fd and file_fd then exit
-    CLOSE r12
-    CLOSE r13
-    EXIT 0
-
-.Lfailed:
-    # Quick 404 response
-    HTTP_ALLOC
-    HTTP_WRITE_STATUS_LINE 404, 11
-    HTTP_SEND_BODY r13, "404 Not Found\n"
-    HTTP_DEALLOC
-    CLOSE r13
-    EXIT 0
-
+# ------------------------------------------------------------------------------
+# http_init: fork WORKER_CORES processes, pin each to a core, then serve.
+# ------------------------------------------------------------------------------
 http_init:
-    xor r14d, r14d                      # r14 = current core index (0..3)
+    xor r14d, r14d                      # r14 = current core index
 
 .Lfork_workers:
     # If we already reached the last core, parent becomes that worker
@@ -962,25 +1020,583 @@ http_init:
     jmp .Lfork_workers
 
 .Lworker_init:
-    # 1. Pin worker process to CPU core r14
-    # Create 128-byte cpu_set_t bitmask on stack
+    # 1. Pin worker process to CPU core r14 (128-byte cpu_set_t on stack)
     sub rsp, 128
-    # Zero out the mask
     xor eax, eax
     mov ecx, 16
     mov rdi, rsp
     rep stosq
-
-    # Set the bit corresponding to our core (1 << r14)
     bts [rsp], r14
-
-    # sys_sched_setaffinity(pid=0, cpusetsize=128, mask=rsp)
     SCHED_SETAFFINITY 0, 128, rsp
     add rsp, 128
 
-    # 2. Worker now runs its own private network setup
-    # Open socket, set SO_REUSEPORT, bind to port 80, and run the accept loop
+    # 2. Worker runs its own private socket + accept loop
     jmp worker_event_loop
+
+# ------------------------------------------------------------------------------
+# worker_event_loop: per-worker epoll-driven event loop.
+#
+# One connection per request slot. Keep-alive connections stay registered until
+# the peer closes, sends "Connection: close", or idles past
+# KEEPALIVE_TIMEOUT_MS. Requests already pipelined into a slot's buffer are
+# served back-to-back before the socket is read again.
+#
+# Persistent registers:
+#   r12 = listening socket fd
+#   r13 = epoll fd
+# ------------------------------------------------------------------------------
+worker_event_loop:
+    # Listening socket is non-blocking so the accept drain can stop on EAGAIN.
+    SOCKET AF_INET, (SOCK_STREAM | SOCK_NONBLOCK), 0
+    mov r12, rax
+    test rax, rax
+    js .Lexit_worker
+    mov [rip + worker_lfd], r12
+
+    # Allow immediate rebinding in TIME_WAIT and N-way bind across workers
+    SETSOCKOPT_REUSEADDR r12
+    SETSOCKOPT_REUSEPORT r12
+
+    # Bind & listen to 0.0.0.0:SERVER_PORT
+    BIND r12, sockaddr_any
+    test rax, rax
+    js .Lexit_worker
+    LISTEN r12
+    test rax, rax
+    js .Lexit_worker
+
+    # Create the epoll instance.
+    xor edi, edi
+    mov rax, SYS_EPOLL_CREATE1
+    syscall
+    test rax, rax
+    js .Lexit_worker
+    mov r13, rax
+    mov [rip + worker_epfd], rax
+
+    # Register the listener under slot id -1.
+    mov dword ptr [rip + ev_tmp], EPOLLIN
+    mov qword ptr [rip + ev_tmp + 4], -1
+    LOAD_ADDR r10, ev_tmp
+    EPOLL_CTL r13, EPOLL_CTL_ADD, r12, r10
+    test rax, rax
+    js .Lexit_worker
+
+.Lepoll_wait:
+    mov rdi, r13
+    LOAD_ADDR rsi, epoll_events
+    mov edx, MAX_CONN
+    mov r10d, KEEPALIVE_TIMEOUT_MS     # 4th syscall arg is r10, not rcx
+    mov rax, SYS_EPOLL_WAIT
+    syscall
+    test rax, rax
+    js .Lepoll_wait                    # EINTR -> retry
+    jz .Lidle_timeout
+    mov [rip + epoll_n], rax
+    mov qword ptr [rip + epoll_i], 0
+
+.Levent_loop:
+    mov rbx, [rip + epoll_i]
+    cmp rbx, [rip + epoll_n]
+    jae .Lepoll_wait
+
+    # rdi = &epoll_events[i] (packed struct, 12 bytes)
+    lea rax, [rbx + rbx*2]
+    shl rax, 2
+    LOAD_ADDR rdi, epoll_events
+    add rdi, rax
+    mov esi, [rdi]                     # events
+    mov r14, [rdi + 4]                 # data = slot id, or -1 for listener
+    inc qword ptr [rip + epoll_i]
+
+    cmp r14, -1
+    je .Levent_accept
+    mov rdi, r14
+    call handle_client_event
+    jmp .Levent_loop
+
+.Levent_accept:
+    call accept_clients
+    jmp .Levent_loop
+
+.Lidle_timeout:
+    call close_idle_connections
+    jmp .Lepoll_wait
+
+.Lexit_worker:
+    EXIT 1
+
+# ------------------------------------------------------------------------------
+# accept_clients: drain the non-blocking listener and register each connection.
+# ------------------------------------------------------------------------------
+accept_clients:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+.Lacc_loop:
+    mov rdi, [rip + worker_lfd]
+    xor esi, esi
+    xor edx, edx
+    mov rax, SYS_ACCEPT
+    syscall
+    test rax, rax
+    js .Lacc_done                      # EAGAIN: backlog drained
+    mov r13, rax                       # client fd
+
+    call claim_slot
+    cmp rax, -1
+    je .Lacc_busy
+    mov r14, rax                       # slot id
+
+    mov rax, r14
+    call get_slot_ptrs                 # rax = req struct, rdx = wire buffer
+    mov dword ptr [rax + REQ_OFF_CLIENT_FD], r13d
+
+    LOAD_ADDR rcx, conn_len
+    mov word ptr [rcx + r14*2], 0
+
+    SETSOCKOPT_SNDTIMEO r13
+
+    mov dword ptr [rip + ev_tmp], (EPOLLIN | EPOLLRDHUP)
+    mov qword ptr [rip + ev_tmp + 4], r14
+    LOAD_ADDR r10, ev_tmp
+    EPOLL_CTL [rip + worker_epfd], EPOLL_CTL_ADD, r13, r10
+    test rax, rax
+    jns .Lacc_loop
+
+    # Registration failed: drop this connection and keep draining.
+    mov rdi, r14
+    call conn_close
+    jmp .Lacc_loop
+
+.Lacc_busy:
+    CLOSE r13
+    jmp .Lacc_loop
+
+.Lacc_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ------------------------------------------------------------------------------
+# handle_client_event(slot=rdi, events=esi)
+# ------------------------------------------------------------------------------
+handle_client_event:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov r12, rdi                       # slot
+    mov r13d, esi                      # events
+
+    test r13d, EPOLLERR
+    jnz .Lhc_close
+
+    test r13d, EPOLLIN
+    jz .Lhc_after_read
+    mov rdi, r12
+    call conn_read                     # eax: 1 = keep, 0 = closed
+    test eax, eax
+    jz .Lhc_done
+
+.Lhc_after_read:
+    test r13d, (EPOLLHUP | EPOLLRDHUP)
+    jnz .Lhc_close
+    jmp .Lhc_done
+
+.Lhc_close:
+    mov rdi, r12
+    call conn_close
+
+.Lhc_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ------------------------------------------------------------------------------
+# conn_read(slot=rdi) -> eax (1 keep, 0 closed)
+# Drains readable bytes into the slot buffer and serves every complete request.
+# ------------------------------------------------------------------------------
+conn_read:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov r12, rdi                       # slot
+    mov rax, r12
+    call get_slot_ptrs                 # rax = req, rdx = buf
+    mov rbx, rax
+    mov r15, rdx
+    mov r13d, [rbx + REQ_OFF_CLIENT_FD]
+
+    LOAD_ADDR rax, conn_len
+    movzx r14d, word ptr [rax + r12*2]
+
+.Lcr_loop:
+    mov ecx, MAX_REQUEST_SIZE
+    sub ecx, r14d
+    jle .Lcr_close                     # buffer full with no complete request
+
+    mov rdi, r13
+    lea rsi, [r15 + r14]
+    mov edx, ecx
+    RECV_NB rdi, rsi, rdx
+    test rax, rax
+    jg .Lcr_got
+    jz .Lcr_eof
+    cmp eax, EAGAIN_NEG
+    je .Lcr_again
+    jmp .Lcr_close
+
+.Lcr_got:
+    add r14d, eax
+    LOAD_ADDR rcx, conn_len
+    mov word ptr [rcx + r12*2], r14w
+
+    mov rdi, r12
+    call process_pipeline
+    test eax, eax
+    jz .Lcr_closed
+
+    LOAD_ADDR rcx, conn_len
+    movzx r14d, word ptr [rcx + r12*2]
+    jmp .Lcr_loop
+
+.Lcr_eof:
+    # Peer half-closed: answer anything already buffered, then close.
+    mov rdi, r12
+    call process_pipeline
+    jmp .Lcr_close
+
+.Lcr_again:
+    mov eax, 1
+    jmp .Lcr_ret
+
+.Lcr_close:
+    mov rdi, r12
+    call conn_close
+.Lcr_closed:
+    xor eax, eax
+.Lcr_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ------------------------------------------------------------------------------
+# process_pipeline(slot=rdi) -> eax (1 keep, 0 closed)
+# Parses and serves every complete request currently buffered for the slot.
+# ------------------------------------------------------------------------------
+process_pipeline:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 16
+
+    mov r12, rdi                       # slot
+    mov rax, r12
+    call get_slot_ptrs                 # rax = req, rdx = buf
+    mov rbx, rax
+    mov r15, rdx
+    mov r13d, [rbx + REQ_OFF_CLIENT_FD]
+
+.Lpp_loop:
+    LOAD_ADDR rax, conn_len
+    movzx r14d, word ptr [rax + r12*2] # buffered length
+    cmp r14d, 4
+    jb .Lpp_keep
+
+    # Locate the end of the header block.
+    lea rcx, [r15 + r14]               # end
+    lea rdx, [rcx - 4]                 # last valid start of "\r\n\r\n"
+    mov rsi, r15
+.Lpp_scan:
+    cmp rsi, rdx
+    ja .Lpp_keep
+    cmp dword ptr [rsi], 0x0a0d0a0d    # "\r\n\r\n"
+    je .Lpp_parse
+    inc rsi
+    jmp .Lpp_scan
+
+.Lpp_parse:
+    mov rdi, rbx
+    mov rsi, r15
+    mov rdx, r14
+    mov ecx, r13d
+    call http_parse_request            # rax = flags
+    mov rcx, REQ_F_ERR_MASK
+    test rax, rcx
+    jnz .Lpp_bad
+
+    movzx edx, word ptr [rbx + REQ_OFF_BODY_OFF]
+    mov ecx, [rbx + REQ_OFF_BODY_LEN]
+    add rdx, rcx                       # bytes needed for this request
+    test rdx, rdx
+    jz .Lpp_bad
+    cmp rdx, MAX_REQUEST_SIZE
+    ja .Lpp_bad
+    cmp r14d, edx
+    jb .Lpp_keep                       # body not fully buffered yet
+    mov [rsp], rdx                     # consumed count
+
+    # Dispatch: user handler, else built-in static file server.
+    mov rax, [rip + handler_fn]
+    test rax, rax
+    jz .Lpp_default
+    mov rdi, rbx
+    mov rsi, r15
+    mov edx, r13d
+    call rax
+    mov rax, [rbx + REQ_OFF_FLAGS]
+    test rax, REQ_F_CLOSE
+    jnz .Lpp_close_after
+    test rax, REQ_F_KEEPALIVE
+    jz .Lpp_close_after
+    jmp .Lpp_advance
+
+.Lpp_default:
+    mov rdi, rbx
+    mov rsi, r15
+    mov edx, r13d
+    call serve_file_request            # eax = 1 keep, 0 close
+    test eax, eax
+    jz .Lpp_close_after
+
+.Lpp_advance:
+    mov rdx, [rsp]                     # consumed
+    mov r8, r14
+    sub r8, rdx                        # leftover bytes
+    lea rsi, [r15 + rdx]
+    mov rdi, r15
+    mov rcx, r8
+    rep movsb                          # compact the next request to the front
+    LOAD_ADDR rax, conn_len
+    mov word ptr [rax + r12*2], r8w
+    jmp .Lpp_loop
+
+.Lpp_bad:
+    # Malformed or oversized request: force the built-in 400 path and close.
+    SET_REQ_FLAG REQ_F_ERR_BAD_URI, rbx
+    mov rdi, rbx
+    mov rsi, r15
+    mov edx, r13d
+    call serve_file_request
+    jmp .Lpp_close_after
+
+.Lpp_close_after:
+    add rsp, 16
+    mov rdi, r12
+    call conn_close
+    xor eax, eax
+    jmp .Lpp_done
+
+.Lpp_keep:
+    mov eax, 1
+    add rsp, 16
+    jmp .Lpp_ret
+
+.Lpp_done:
+.Lpp_ret:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ------------------------------------------------------------------------------
+# conn_close(slot=rdi): deregister, close fd, release the slot.
+# ------------------------------------------------------------------------------
+conn_close:
+    push rbx
+    push r12
+
+    mov r12, rdi
+    mov rax, r12
+    shl rax, 6
+    LOAD_ADDR rbx, req_structs
+    add rbx, rax
+
+    mov edi, [rbx + REQ_OFF_CLIENT_FD]
+    test edi, edi
+    jle .Lcc_release
+
+    mov rsi, [rip + worker_epfd]
+    mov rdx, rdi
+    mov rdi, rsi
+    mov rsi, EPOLL_CTL_DEL
+    xor r10d, r10d
+    mov rax, SYS_EPOLL_CTL
+    syscall
+
+    mov edi, [rbx + REQ_OFF_CLIENT_FD]
+    CLOSE rdi
+    mov dword ptr [rbx + REQ_OFF_CLIENT_FD], -1
+
+.Lcc_release:
+    LOAD_ADDR rax, conn_len
+    mov word ptr [rax + r12*2], 0
+    mov rdi, r12
+    call release_slot
+    pop r12
+    pop rbx
+    ret
+
+# ------------------------------------------------------------------------------
+# close_idle_connections: drop keep-alive sockets that have no buffered bytes.
+# Called when epoll_wait times out so idle connections cannot pin a worker.
+# ------------------------------------------------------------------------------
+close_idle_connections:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    xor r14d, r14d
+.Lci_loop:
+    cmp r14d, MAX_CONN
+    jae .Lci_done
+    bt qword ptr [rip + active_mask], r14
+    jnc .Lci_next
+    LOAD_ADDR rax, conn_len
+    cmp word ptr [rax + r14*2], 0
+    jne .Lci_next
+    mov rdi, r14
+    call conn_close
+.Lci_next:
+    inc r14d
+    jmp .Lci_loop
+
+.Lci_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ------------------------------------------------------------------------------
+# serve_file_request(req=rdi, wire=rsi, fd=edx) -> eax (1 keep, 0 close)
+# Built-in zero-copy static file server (used when no handler is registered).
+# Preserves the callee-saved registers the event loop relies on.
+# ------------------------------------------------------------------------------
+serve_file_request:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov r12, rdi                        # r12 = req struct
+    mov r13, rsi                        # r13 = wire buffer
+    mov r14d, edx                       # r14d = client fd
+
+    xor ebp, ebp                        # default: close after this response
+
+    # Reject requests that tripped any security / protocol error flag
+    mov rax, [r12 + REQ_OFF_FLAGS]
+    mov rcx, REQ_F_ERR_MASK
+    test rax, rcx
+    jnz .Lsf_bad_request
+
+    # HTTP/1.1 defaults to keep-alive unless "Connection: close" was seen.
+    test rax, REQ_F_CLOSE
+    jnz .Lsf_keep_decided
+    test rax, REQ_F_KEEPALIVE
+    jz .Lsf_keep_decided
+    mov ebp, 1
+
+.Lsf_keep_decided:
+    movzx ebx, word ptr [r12 + REQ_OFF_URI_OFF]
+    movzx r15d, word ptr [r12 + REQ_OFF_URI_LEN]
+
+    # Point rdi at the URI and NUL-terminate it in place.
+    # Absolute paths ("/etc/hostname") are served straight from the root.
+    lea rdi, [r13 + rbx]
+    mov byte ptr [rdi + r15], 0
+
+    # open(rdi, O_RDONLY)
+    xor esi, esi
+    mov eax, 2
+    syscall
+    test eax, eax
+    js .Lsf_not_found
+    mov r12d, eax                       # r12d = file fd (req ptr no longer needed)
+
+    # sys_fstat(fd, statbuf) to obtain exact byte size
+    sub rsp, 144
+    FSTAT r12d, rsp
+    mov r15, [rsp + 48]                 # st_size is at offset 48
+    add rsp, 144
+
+    # Send headers with exact Content-Length, then stream the file
+    HTTP_ALLOC
+    HTTP_WRITE_STATUS_LINE 200, 11
+    HTTP_WRITE_HEADER_KV "Server", "uhttp"
+    test ebp, ebp
+    jz .Lsf_hdr_close
+    HTTP_WRITE_HEADER_KV "Connection", "keep-alive"
+    jmp .Lsf_hdr_ct
+.Lsf_hdr_close:
+    HTTP_WRITE_HEADER_KV "Connection", "close"
+.Lsf_hdr_ct:
+    HTTP_WRITE_HEADER_KV "Content-Type", "text/plain"
+    # NOTE: HTTP_SEND_FILE releases the HTTP_ALLOC scratchpad itself.
+    HTTP_SEND_FILE r14, r12, r15
+
+    CLOSE r12
+    jmp .Lsf_return
+
+.Lsf_not_found:
+    HTTP_ALLOC
+    HTTP_WRITE_STATUS_LINE 404, 11
+    test ebp, ebp
+    jz .Lsf_404_close
+    HTTP_WRITE_HEADER_KV "Connection", "keep-alive"
+    jmp .Lsf_404_body
+.Lsf_404_close:
+    HTTP_WRITE_HEADER_KV "Connection", "close"
+.Lsf_404_body:
+    HTTP_SEND_BODY r14, "404 Not Found\n"
+    HTTP_DEALLOC
+    jmp .Lsf_return
+
+.Lsf_bad_request:
+    xor ebp, ebp                        # malformed requests always close
+    HTTP_ALLOC
+    HTTP_WRITE_STATUS_LINE 400, 11
+    HTTP_WRITE_HEADER_KV "Connection", "close"
+    HTTP_SEND_BODY r14, "400 Bad Request\n"
+    HTTP_DEALLOC
+
+.Lsf_return:
+    mov eax, ebp
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
 
 # ------------------------------------------------------------------------------
 # itoa(u64 val)
@@ -1058,8 +1674,7 @@ claim_slot:
     # Because uhttp runs multi-core and not multi-threaded,
     # we don't need any atomic operations!
 
-    bts rax, rdx                        # 1 cycle: mark slot busy in register
-    mov [rip + active_mask], rax        # Store updated mask to .bss
+    bts qword ptr [rip + active_mask], rdx   # Mark slot busy in the real mask
 
     mov rax, rdx                        # rax = claimed slot_id (0..63)
     ret
@@ -1104,7 +1719,34 @@ get_slot_ptrs:
     ret
 
 # ------------------------------------------------------------------------------
+# http_parse_request(http_request *req, char *wire_buf, u64 len, int client_fd)
+# Parses an in-memory request (used by the event loop after buffering).
+# In:
+#   rdi = pointer to 64-byte http_request struct target
+#   rsi = wire buffer containing the request
+#   rdx = number of valid bytes in the buffer
+#   ecx = client socket file descriptor
+# Out:
+#   rax = 64-bit parsed flags mask
+# Preserves: rbx, r12, r13, r14, r15
+# ------------------------------------------------------------------------------
+.global http_parse_request
+http_parse_request:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov r12, rdi                        # r12 = struct base pointer
+    mov r13, rsi                        # r13 = wire buffer base pointer
+    mov r15, rdx                        # r15 = valid bytes
+    mov r14d, ecx                       # r14d = client_fd
+    jmp .Lparse_body
+
+# ------------------------------------------------------------------------------
 # http_read_request(http_request *req, char *wire_buf, int client_fd)
+# Blocking one-shot read + parse (kept for the socketpair-based test harness).
 # In:
 #   rdi = pointer to 64-byte http_request struct target
 #   rsi = pointer to wire buffer receiving raw network data
@@ -1135,6 +1777,7 @@ http_read_request:
     jle .Lread_error                    # <= 0: client disconnect or socket fault
     mov r15, rax                        # r15 = total bytes read
 
+.Lparse_body:
     # --------------------------------------------------------------------------
     # 2. Fast Zero the 64-byte struct (1 cache line)
     # --------------------------------------------------------------------------
@@ -1360,10 +2003,30 @@ http_read_request:
     jmp .Lfind_first_crlf
 
 .Lcheck_http_20:
-    # "HTTP/2.0" or "HTTP/2 "
+    # Must be a known major version with a '.' digit: "HTTP/2.x" or "HTTP/3.x".
+    # Anything else (e.g. "HTTP/9.9") is rejected rather than silently treated
+    # as HTTP/2.
     cmp dword ptr [rsi], 0x50545448     # "HTTP"
     jne .Lbad_version
+    mov al, byte ptr [rsi + 5]          # major version digit
+    cmp al, '2'
+    je .Lhttp2_major
+    cmp al, '3'
+    je .Lhttp3_major
+    jmp .Lbad_version
+
+.Lhttp2_major:
+    cmp byte ptr [rsi + 6], '.'
+    jne .Lbad_version
     or qword ptr [r12 + REQ_OFF_FLAGS], REQ_VER_20
+    add rsi, 8
+    jmp .Lfind_first_crlf
+
+.Lhttp3_major:
+    cmp byte ptr [rsi + 6], '.'
+    jne .Lbad_version
+    or qword ptr [r12 + REQ_OFF_FLAGS], REQ_VER_30
+    add rsi, 8
     jmp .Lfind_first_crlf
 
 .Lbad_version:
@@ -1407,9 +2070,9 @@ http_read_request:
     je .Lmatch_connection
 
     # --- Match "Cont" (Content-Length / Content-Type) ---
-    cmp eax, 0x746e6543                 # "Cont"
+    cmp eax, 0x746e6f43                 # "Cont"
     je .Lmatch_content
-    cmp eax, 0x746e6563                 # "cont"
+    cmp eax, 0x746e6f63                 # "cont"
     je .Lmatch_content
 
     # --- Match "User" (User-Agent) ---
@@ -1475,9 +2138,16 @@ http_read_request:
     # Inspect first 4 bytes of value
     mov eax, [r13 + rax]
     cmp eax, 0x736f6c63                 # "clos" (close)
-    jne .Lcheck_upgrade
+    jne .Lcheck_keep
     SET_REQ_FLAG REQ_F_CLOSE
     CLEAR_REQ_FLAG REQ_F_KEEPALIVE
+    jmp .Lheader_loop
+
+.Lcheck_keep:
+    cmp eax, 0x7065656b                 # "keep" (keep-alive, explicit)
+    jne .Lcheck_upgrade
+    SET_REQ_FLAG REQ_F_KEEPALIVE
+    CLEAR_REQ_FLAG REQ_F_CLOSE
     jmp .Lheader_loop
 
 .Lcheck_upgrade:
@@ -1520,11 +2190,40 @@ http_read_request:
     mov [r12 + REQ_OFF_CT_LEN], dx
     SET_REQ_FLAG REQ_F_HAS_CT
 
-    # Check for application/json ("appl")
-    mov eax, [r13 + rax]
-    cmp eax, 0x6c707061
-    jne .Lheader_loop
+    lea rbx, [r13 + rax]
+    mov eax, [rbx]
+    cmp eax, 0x6c707061                 # "appl"
+    je .Lct_application
+    cmp eax, 0x74786574                 # "text"
+    je .Lct_text
+    cmp eax, 0x746c756d                 # "mult"
+    je .Lct_multipart
+    jmp .Lheader_loop
+
+.Lct_application:
+    movzx eax, byte ptr [rbx + 12]      # char after "application/"
+    cmp eax, 'j'
+    je .Lct_json
+    cmp eax, 'x'
+    je .Lct_urlencoded
+    cmp eax, 'o'
+    je .Lct_octet
+    jmp .Lheader_loop
+
+.Lct_json:
     SET_REQ_FLAG REQ_F_CT_JSON
+    jmp .Lheader_loop
+.Lct_urlencoded:
+    SET_REQ_FLAG REQ_F_CT_URLENCODED
+    jmp .Lheader_loop
+.Lct_octet:
+    SET_REQ_FLAG REQ_F_CT_OCTET
+    jmp .Lheader_loop
+.Lct_text:
+    SET_REQ_FLAG REQ_F_CT_TEXT
+    jmp .Lheader_loop
+.Lct_multipart:
+    SET_REQ_FLAG REQ_F_CT_MULTIPART
     jmp .Lheader_loop
 
 .Lmatch_ua:
@@ -1560,10 +2259,82 @@ http_read_request:
     jmp .Lheader_loop
 
 .Lmatch_accept:
+    # Distinguish "Accept:" from "Accept-Encoding:"
+    cmp byte ptr [rsi + 6], ':'
+    je .Laccept_plain
+    cmp byte ptr [rsi + 6], '-'
+    jne .Lhandle_other_header
+    mov al, byte ptr [rsi + 7]          # must be 'E'/'e' ("Encoding"), else other
+    or al, 0x20
+    cmp al, 'e'
+    jne .Lhandle_other_header
+    jmp .Laccept_encoding
+
+.Laccept_plain:
     add rsi, 7                          # Skip "Accept:"
     call .Lextract_val
     SET_REQ_FLAG REQ_F_HAS_ACCEPT
+    lea rbx, [r13 + rax]
+
+    # application/json -> Accept: JSON
+    cmp dword ptr [rbx], 0x6c707061     # "appl"
+    jne .Laccept_check_html
+    cmp byte ptr [rbx + 12], 'j'
+    jne .Lheader_loop
+    SET_REQ_FLAG REQ_F_ACCEPT_JSON
     jmp .Lheader_loop
+
+.Laccept_check_html:
+    cmp dword ptr [rbx], 0x74786574     # "text"
+    jne .Lheader_loop
+    cmp dword ptr [rbx + 5], 0x6c6d7468 # "html"
+    jne .Lheader_loop
+    SET_REQ_FLAG REQ_F_ACCEPT_HTML
+    jmp .Lheader_loop
+
+.Laccept_encoding:
+    add rsi, 16                         # Skip "Accept-Encoding:"
+    call .Lextract_val
+    lea rbx, [r13 + rax]
+    movzx ecx, dx                       # ecx = value length
+    xor edx, edx                        # edx = scan index
+
+.Lae_loop:
+    cmp edx, ecx
+    jae .Lheader_loop
+    mov al, byte ptr [rbx + rdx]
+
+    cmp al, 'g'
+    je .Lae_try_gzip
+    cmp al, 'b'
+    je .Lae_try_br
+    cmp al, 'z'
+    je .Lae_try_zstd
+
+.Lae_next:
+    inc edx
+    jmp .Lae_loop
+
+.Lae_try_gzip:
+    lea rsi, [rbx + rdx]
+    cmp dword ptr [rsi], 0x70697a67     # "gzip"
+    jne .Lae_next
+    SET_REQ_FLAG REQ_F_GZIP_ACCEPTED
+    jmp .Lae_next
+
+.Lae_try_br:
+    lea rsi, [rbx + rdx]
+    cmp word ptr [rsi], 0x7262          # "br"
+    jne .Lae_next
+    SET_REQ_FLAG REQ_F_BR_ACCEPTED
+    jmp .Lae_next
+
+.Lae_try_zstd:
+    lea rsi, [rbx + rdx]
+    cmp dword ptr [rsi], 0x6474737a     # "zstd"
+    jne .Lae_next
+    SET_REQ_FLAG REQ_F_ZSTD_ACCEPTED
+    jmp .Lae_next
 
 .Lmatch_transfer_encoding:
     add rsi, 18                         # Skip "Transfer-Encoding:"
@@ -1633,6 +2404,7 @@ http_read_request:
     mov rax, [r12 + REQ_OFF_FLAGS]      # Return flags in rax
 
 .Lparse_abort:
+    mov rax, [r12 + REQ_OFF_FLAGS]      # Truncated parse: return flags seen so far
     mov rdi, r12                        # Restore pointer to struct base
     pop r15
     pop r14

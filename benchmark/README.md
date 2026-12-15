@@ -1,0 +1,264 @@
+# Benchmarking µHTTP
+
+Two benchmark tracks share one C load generator and one CSV format:
+
+- **Version over version** (`run.sh`) — the same engine at different commits and
+  minor versions, so the deltas are meaningful.
+- **Cross-engine** (`compare.sh`) — µHTTP against Mongoose 7.24 and GNU
+  libmicrohttpd 1.0.1 on the same host, with one event loop / one worker each.
+
+The load generator is a single self-contained C program
+(`benchmark/loadgen.c`, epoll + non-blocking sockets). It is used for every
+engine, so numbers are comparable across projects rather than across tools.
+Version runs need only `as`, `ld`, `git`, `gcc` and `python3`; the comparison
+also fetches the two libraries with `benchmark/third_party/fetch.sh`.
+
+## What is measured
+
+Each run drives HTTP/1.1 traffic against a static file and records:
+
+- **Throughput** — successful requests per second
+- **Latency** — average, min, p50, p90, p95, p99, p99.9, max, standard deviation
+  (in milliseconds, one sample per completed request)
+- **Server CPU** — user, system and total seconds for the server process group,
+  sampled from `/proc/<pgid>/stat`
+- **Footprint** — idle and peak resident set size from `/proc/<pgid>/statm`,
+  plus the server binary and shared-library sizes
+- **Errors** — failed/refused/reset connections and malformed responses
+
+`--mode keepalive` reuses connections and can pipeline requests; `--mode close`
+opens and closes a connection per request. The default workload is keep-alive
+with 32 connections and pipeline 1.
+
+Results are appended per run to `data/results.csv`. `report.py` groups the
+standard version runs by **minor version** (median) for the table in the
+top-level `README.md`, and by **commit** for the history below. Comparison
+batches are reported separately and never mixed into the version table.
+
+## Results
+
+<!-- BENCHMARK_HISTORY_START -->
+### Results by commit
+
+<p align="center"><img src="charts/versions-all.svg" alt="µHTTP throughput and p99 latency by commit" width="880"></p>
+
+| Commit | Version | Throughput | Δ | p50 | p95 | p99 | RSS peak | Errors | Runs | Date |
+|:-------|:--------|-----------:|--:|----:|----:|----:|--------:|-------:|-----:|:-----|
+| `*` | v0.1.0 | 71,349 req/s | — | 0.42 ms | 0.68 ms | 1.54 ms | 176 kB | 0 | 3 | 2026-12-15 |
+
+<sub>Median per (version, commit), standard runs only. Δ compares consecutive commits of the same version. Throughput: higher is better; p50, p95, p99, RSS: lower is better. A `*` marks an uncommitted working tree. CPU and RSS are server-only; the client's CPU is recorded in the CSV.</sub>
+<!-- BENCHMARK_HISTORY_END -->
+
+
+<!-- COMPARISON_START -->
+### Cross-engine comparison
+
+<p align="center"><img src="charts/compare-all.svg" alt="µHTTP vs Mongoose vs libmicrohttpd throughput and p99" width="960"></p>
+
+Batch `compare-final` · 2 vCPU · QEMU Virtual CPU version 2.5+ · 1024 B static file · medians of the repeats.
+
+| Engine | Case | req/s | p50 | p90 | p95 | p99 | p99.9 | CPU s | RSS peak | Bin | Lib | Errors |
+|:-------|:-----|------:|----:|----:|----:|----:|------:|------:|--------:|----:|----:|-------:|
+| µHTTP | 1 worker, keep-alive, 1 conn, p1 | 27,420 | 0.03 | 0.04 | 0.04 | 0.05 | 0.80 | 1.91 | 28 kB | 6.2 kB | — | 0 |
+| µHTTP | 4 workers, keep-alive, 32 conns, p1 | 74,474 | 0.40 | 0.50 | 0.64 | 1.26 | 3.75 | 3.32 | 172 kB | 6.2 kB | — | 0 |
+| µHTTP | 1 worker, keep-alive, 32 conns, p1 | 90,042 | 0.32 | 0.45 | 0.49 | 0.99 | 1.63 | 3.42 | 92 kB | 6.2 kB | — | 0 |
+| µHTTP | 1 worker, keep-alive, 32 conns, p16 | 282,556 | 1.72 | 2.09 | 2.58 | 3.56 | 4.29 | 4.95 | 92 kB | 6.2 kB | — | 0 |
+| µHTTP | 1 worker, close, 32 conns, p1 | 32,396 | 0.47 | 0.76 | 0.89 | 1.55 | 2.21 | 3.35 | 92 kB | 6.2 kB | — | 0 |
+| Mongoose | 1 event loop, keep-alive, 1 conn, p1 | 24,415 | 0.03 | 0.04 | 0.05 | 0.06 | 0.75 | 2.64 | 1.8 MB | 180.6 kB | — | 0 |
+| Mongoose | 1 event loop, keep-alive, 32 conns, p1 | 89,387 | 0.33 | 0.43 | 0.50 | 1.14 | 1.58 | 4.76 | 2.8 MB | 180.6 kB | — | 0 |
+| Mongoose | 1 event loop, keep-alive, 32 conns, p16 | 93,626 | 2.90 | 5.07 | 5.37 | 5.72 | 7.43 | 4.99 | 2.8 MB | 180.6 kB | — | 0 |
+| Mongoose | 1 event loop, close, 32 conns, p1 | 23,816 | 1.28 | 1.43 | 1.66 | 2.12 | 2.83 | 4.87 | 2.8 MB | 180.6 kB | — | 0 |
+| libmicrohttpd | internal thread, keep-alive, 1 conn, p1 | 26,843 | 0.03 | 0.04 | 0.04 | 0.05 | 0.82 | 2.93 | 4.3 MB | 16.2 kB | 229.9 kB | 0 |
+| libmicrohttpd | internal thread, keep-alive, 32 conns, p1 | 71,681 | 0.41 | 0.49 | 0.54 | 1.30 | 1.74 | 4.79 | 5.4 MB | 16.2 kB | 229.9 kB | 0 |
+| libmicrohttpd | internal thread, keep-alive, 32 conns, p16 | 82,703 | 3.34 | 5.78 | 6.09 | 6.67 | 8.18 | 4.98 | 5.5 MB | 16.2 kB | 229.9 kB | 0 |
+| libmicrohttpd | internal thread, close, 32 conns, p1 | 33,504 | 0.47 | 0.77 | 0.88 | 1.53 | 2.26 | 4.03 | 5.2 MB | 16.2 kB | 229.9 kB | 0 |
+
+<sub>Server CPU seconds during the measured window (can exceed the wall-clock duration with multiple workers). RSS is the summed resident set of the server process group from /proc. Bin/Lib are file sizes; libc is not counted. `—` means the engine is statically linked or the field was not recorded. req/s: higher is better; p50..p99.9, CPU, RSS and size: lower is better.</sub>
+
+#### Footprint
+
+<p align="center"><img src="charts/footprint.svg" alt="µHTTP vs Mongoose vs libmicrohttpd footprint" width="960"></p>
+
+| Engine | Version | Binary | Shared lib | RSS idle | RSS peak |
+|:-------|:--------|-------:|-----------:|---------:|---------:|
+| µHTTP | 0.1.0 | 6.2 kB | — | 24 kB | 28 kB |
+| Mongoose | 7.24 | 180.6 kB | — | 1.8 MB | 1.8 MB |
+| libmicrohttpd | 1.0.1 | 16.2 kB | 229.9 kB | 4.3 MB | 4.3 MB |
+
+<sub>Lower is better for all three. µHTTP is a freestanding static ELF; Mongoose and libmicrohttpd link a C runtime, and the latter a shared library.</sub>
+
+#### Feature comparison (not a ranking)
+
+| Feature | µHTTP | Mongoose 7.24 | libmicrohttpd 1.0.1 |
+|:--------|:------|:--------------|:--------------------|
+| HTTP/1.1 keep-alive | yes | yes | yes |
+| Pipelining (exercised here) | yes | yes | yes |
+| Static file serving built in | yes | yes | no (library) |
+| Application request handler | yes | yes | yes |
+| TLS | no | optional (not built) | optional (not built) |
+| WebSocket | no | yes | no |
+| HTTP/2 | no | no | no |
+| Response compression | no | no | no |
+| CGI | no | no | no |
+| Worker model | process per CPU | single event loop | internal thread |
+| License | MIT | GPL-2.0 / commercial | LGPL-2.1+ |
+
+<sub>Only the core HTTP/1.1 subset is exercised by this benchmark; the feature column is a summary of each project's documented surface, not a test result. "Optional" means the library can be built with it; this comparison builds the plain HTTP servers.</sub>
+<!-- COMPARISON_END -->
+
+
+### Where the version comes from
+
+The version label is derived from the **current branch**, so cutting a
+`v0.2.0` branch is all it takes to record `v0.2.0` data:
+
+| Branch | Recorded version |
+|--------|------------------|
+| `v0.2.0`, `0.2.0`, `release/0.2.0` | `0.2.0` |
+| `release/0.3.0-rc1` | `0.3.0-rc1` |
+| `main`, `develop`, `feature/*` | falls back to the `VERSION` file |
+
+In CI the checkout is detached, so `GITHUB_REF_NAME` / `GITHUB_HEAD_REF` are
+used as the branch. `--version` still overrides everything. Print the resolved
+label with `./benchmark/run.sh --print-version`.
+
+## Files
+
+| File | Purpose |
+|------|---------|
+| `loadgen.c` | C epoll load generator; emits JSON with latency percentiles, CPU and RSS. |
+| `record.sh` | Start one server, run the load generator, append one CSV row. Shared by both tracks. |
+| `run.sh` | Build the current (or an older) revision and record a version-over-version run. |
+| `compare.sh` | Build and benchmark µHTTP, Mongoose and libmicrohttpd on the same host. |
+| `report.py` | Aggregate the CSV, write a local chart, inject all README blocks. |
+| `servers/mongoose_server.c` | Minimal Mongoose static-file server used for the comparison. |
+| `servers/mhd_server.c` | Minimal libmicrohttpd static-file server used for the comparison. |
+| `third_party/fetch.sh` | Fetch pinned Mongoose/libmicrohttpd build inputs; nothing is vendored. |
+| `data/results.csv` | Per-run results (committed). |
+| `data/raw/` | Per-run logs + JSON (git-ignored). |
+| `charts/` | Committed SVG charts rendered by `report.py` and embedded in the READMEs. |
+| `install-hooks.sh` | Optional local `post-commit` hook. |
+
+## Usage
+
+```bash
+# Benchmark the current working tree, record it and update the README
+./benchmark/run.sh
+
+# Print the version that would be recorded (from the branch)
+./benchmark/run.sh --print-version
+
+# Benchmark an older revision (version read from its VERSION file/tag)
+./benchmark/run.sh --rev v0.1.0
+./benchmark/run.sh --rev v0.1.0 --version 0.1.0   # force a label
+
+# Record without touching the README
+./benchmark/run.sh --no-report
+
+# Compare against Mongoose and libmicrohttpd (fetches them on first run)
+./benchmark/compare.sh
+./benchmark/compare.sh --quick --no-report        # 2s per case, no README
+./benchmark/compare.sh --report                   # regenerate both READMEs
+
+# Rebuild the chart/READMEs from existing data only
+python3 benchmark/report.py
+```
+
+### Dependencies
+
+`run.sh` needs `as`, `ld`, `git`, `gcc` and `python3`. `compare.sh` additionally
+runs `./benchmark/third_party/fetch.sh`, which:
+
+- downloads the Mongoose 7.24 source tarball (GPL-2.0-only or commercial), and
+- installs libmicrohttpd 1.0.1 headers/library from the system (via `pkg-config`)
+  or from Debian/Ubuntu packages unpacked into `benchmark/third_party/mhd`
+  (LGPL-2.1-or-later) without needing root.
+
+Both libraries are benchmark-only and are never vendored or linked into µHTTP.
+Set `MONGOOSE_SRC=/path` to reuse a local Mongoose checkout offline.
+
+### Configuration
+
+Pass flags or set the matching environment variables:
+
+| Flag | Env | Default | Meaning |
+|------|-----|---------|---------|
+| `--port` | `PORT` | `18080` | Listening port for the benchmark server. |
+| `--duration` | `DURATION` | `10` | Measured seconds per run. |
+| `--warmup` | `WARMUP` | `2` | Discarded warm-up seconds. |
+| `--connections` | `CONNECTIONS` | `32` | Concurrent client connections. |
+| `--pipeline` | `PIPELINE` | `1` | Requests written per connection per batch. |
+| `--mode` | `MODE` | `keepalive` | `keepalive` or `close`. |
+| `--workers` | `WORKERS` | `4` | µHTTP `WORKER_CORES`. |
+| `--taskset-server` | `TASKSET_SERVER` | unset | Pin the server with `taskset -c`. |
+| `--taskset-client` | `TASKSET_CLIENT` | unset | Pin the load generator with `taskset -c`. |
+
+The payload is a generated 1 KiB file (`PAYLOAD_BYTES`) at
+`/tmp/uhttp-bench-payload-<size>.txt`, so the measurement is dominated by
+request handling rather than disk I/O.
+
+`compare.sh` uses one event loop / one worker for every engine, pins the server
+to CPU 0 and the load generator to CPU 1 (µHTTP pins its own workers, so the
+server must start at CPU 0), and repeats each case `--repeats` times (default 3,
+median reported). A final row runs µHTTP with its default 4 workers unpinned.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--quick` | off | 2s measured, 1s warmup. |
+| `--duration` / `--warmup` | 5 / 1 | Per-case timing. |
+| `--repeats` | 3 | Repetitions per engine/case. |
+| `--base-port` | 18200 | First port; each case uses the next one. |
+| `--no-pin` | off | Do not pin server/client to separate CPUs. |
+| `--report` | off | Regenerate the README tables after the run. |
+
+### Notes on fairness
+
+- Run comparisons on the **same machine** when it matters; CI runners are noisy
+  and often shared. All comparison rows record the host CPU count/model.
+- Keep `--connections`, `--workers`, `--mode`, `--pipeline` and the payload
+  identical between engines and versions.
+- Compare **one worker to one event loop**: µHTTP gets one pinned process,
+  Mongoose one event loop, libmicrohttpd one internal thread.
+- µHTTP's error column stays 0 in the recorded runs; a non-zero value means the
+  load generator saw a refused/reset connection or a malformed response.
+- In `close` mode the load generator reads the full response and then resets the
+  socket (`SO_LINGER=0`), so back-to-back runs do not accumulate `TIME_WAIT`
+  entries and exhaust the ephemeral port range.
+- A run where the server produces almost no responses over the measured window
+  (a startup/OS scheduling stall, not a real result) is refused and retried up
+  to five times; only completed runs reach `results.csv`.
+- Old revisions that hard-code port 80 are patched only for the port so they can
+  be benchmarked unprivileged; no performance-relevant code is changed.
+
+## Recording results
+
+Benchmarks are recorded on a **known host**. Shared CI runners have different
+(and often faster) CPUs, so their numbers are not comparable and are not written
+to `results.csv`; `report.py` also ignores rows from a different host than the
+baseline. CI (`.github/workflows/ci.yml`) only builds and runs the test suite.
+
+### Local post-commit hook (optional)
+
+To record a data point after every local commit:
+
+```bash
+./benchmark/install-hooks.sh          # install
+./benchmark/install-hooks.sh --uninstall
+```
+
+The hook runs with a short duration (`UHTTP_BENCH_DURATION`, default 5s,
+`UHTTP_BENCH_CONNECTIONS`, default 32) in a detached session so it survives the
+commit, and skips commits that contain `[skip benchmark]`. Set
+`UHTTP_SKIP_BENCHMARK=1` for a single commit. If another run is already in
+progress it waits (up to `UHTTP_BENCH_LOCK_WAIT`, default 600s) so every commit
+still gets a data point. It appends to the CSV and updates the working tree;
+commit those changes yourself when convenient.
+
+### Manual
+
+```bash
+./benchmark/run.sh --report        # record current tree, refresh tables + charts
+./benchmark/compare.sh --report    # refresh the cross-engine comparison
+git add benchmark/data/results.csv benchmark/charts README.md benchmark/README.md
+git commit -m "Record benchmark"
+```
