@@ -48,6 +48,8 @@
 .equ MSG_DONTWAIT,     0x40
 .equ SO_SNDTIMEO,      21
 .equ SEND_TIMEOUT_S,   10
+.equ IPPROTO_TCP,      6
+.equ TCP_NODELAY,      1
 .equ EAGAIN_NEG,       -11
 
 # ==============================================================================
@@ -940,6 +942,26 @@ status_lookup_table:
     add rsp, 16
 .endm
 
+# ------------------------------------------------------------------------------
+# SETSOCKOPT_NODELAY sockfd
+# Disable Nagle so the header write and the body sendfile leave back-to-back.
+# Without this a normal keep-alive client stalls ~40ms per request (Nagle waits
+# for the ACK of the header segment; the client waits for its delayed-ACK timer).
+# Clobbers: rax, rdi, rsi, rdx, r8, r10, r11
+# ------------------------------------------------------------------------------
+.macro SETSOCKOPT_NODELAY sockfd
+    sub rsp, 16
+    mov dword ptr [rsp], TCP_NODELAY
+    mov rdi, \sockfd
+    mov rsi, IPPROTO_TCP
+    mov rdx, TCP_NODELAY
+    mov r10, rsp
+    mov r8, 4
+    mov rax, SYS_SETSOCKOPT
+    syscall
+    add rsp, 16
+.endm
+
 # Use DEF_SOCKADDR_IN to define sockaddr_obj
 .macro BIND sockfd, sockaddr_obj
     LOAD_ADDR r8, \sockaddr_obj
@@ -1159,6 +1181,7 @@ accept_clients:
     mov word ptr [rcx + r14*2], 0
 
     SETSOCKOPT_SNDTIMEO r13
+    SETSOCKOPT_NODELAY r13
 
     mov dword ptr [rip + ev_tmp], (EPOLLIN | EPOLLRDHUP)
     mov qword ptr [rip + ev_tmp + 4], r14

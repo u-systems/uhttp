@@ -38,6 +38,18 @@ COMPARE_CHART = "compare.svg"
 COMPARE_ALL_CHART = "compare-all.svg"
 LATENCY_CHART = "latency.svg"
 FOOTPRINT_CHART = "footprint.svg"
+HEY_CHART = "hey.svg"
+CHART_SUBDIR = ""
+
+
+def readme_chart(name):
+    base = "benchmark/charts"
+    return f"{base}/{CHART_SUBDIR}/{name}" if CHART_SUBDIR else f"{base}/{name}"
+
+
+def bench_chart(name):
+    base = "charts"
+    return f"{base}/{CHART_SUBDIR}/{name}" if CHART_SUBDIR else f"{base}/{name}"
 README_PATH = os.path.join(ROOT, "README.md")
 BENCH_README_PATH = os.path.join(ROOT, "benchmark", "README.md")
 VERSION_PATH = os.path.join(ROOT, "VERSION")
@@ -50,6 +62,8 @@ COMPARE_START = "<!-- COMPARE_SUMMARY_START -->"
 COMPARE_END = "<!-- COMPARE_SUMMARY_END -->"
 COMPARISON_START = "<!-- COMPARISON_START -->"
 COMPARISON_END = "<!-- COMPARISON_END -->"
+HEY_START = "<!-- HEY_START -->"
+HEY_END = "<!-- HEY_END -->"
 VERSION_START = "<!-- VERSION_START -->"
 VERSION_END = "<!-- VERSION_END -->"
 
@@ -445,6 +459,8 @@ def comparison_batch(rows, batch):
     for r in rows:
         if not r["batch"] or r["batch"] == "legacy":
             continue
+        if r["tool"] == "hey":
+            continue
         candidates.setdefault(r["batch"], []).append(r)
     if batch:
         return batch, candidates.get(batch, [])
@@ -574,7 +590,7 @@ def render_version_table(series, current_version, limit):
 
     lines = [START, "### Results by minor version", ""]
     lines.append(
-        '<p align="center"><img src="benchmark/charts/versions.svg" '
+        f'<p align="center"><img src="{readme_chart('versions.svg')}" '
         'alt="µHTTP throughput and p99 latency by minor version" width="880">'
         "</p>"
     )
@@ -664,7 +680,7 @@ def render_history(rows, target, tool, limit):
 
     lines = [HISTORY_START, "### Results by commit", ""]
     lines.append(
-        '<p align="center"><img src="charts/versions-all.svg" '
+        f'<p align="center"><img src="{bench_chart('versions-all.svg')}" '
         'alt="µHTTP throughput and p99 latency by commit" width="880"></p>'
     )
     lines.append("")
@@ -676,12 +692,15 @@ def render_history(rows, target, tool, limit):
         "|:-------|:--------|-----------:|--:|----:|----:|----:|--------:|"
         "-------:|-----:|:-----|"
     )
+    deltas = []
     prev = None
     for e in entries:
-        if prev is not None and prev["version"] == e["version"]:
-            d_rps = fmt_delta(prev["rps"], e["rps"])
-        else:
-            d_rps = "—"
+        deltas.append(fmt_delta(prev["rps"], e["rps"]) if prev else "—")
+        prev = e
+
+    for idx in range(len(entries) - 1, -1, -1):
+        e = entries[idx]
+        d_rps = deltas[idx]
         commit = f"`{esc(short_commit(e['commit']))}`" if e["commit"] else "`*`"
         date = (e["last_seen"] or "")[:10]
         lines.append(
@@ -690,11 +709,10 @@ def render_history(rows, target, tool, limit):
             f"{fmt_ms(e['p99'])} ms | {fmt_kb(e['rss'])} | "
             f"{fmt_int(e['errors'])} | {e['runs']} | {date} |"
         )
-        prev = e
     lines.append("")
     lines.append(
-        "<sub>Median per (version, commit), standard runs only. Δ compares "
-        "consecutive commits of the same version. Throughput: higher is better; "
+        "<sub>Median per (version, commit), standard runs only. Δ compares each "
+        "row with the previous version/commit. Throughput: higher is better; "
         "p50, p95, p99, RSS: lower is better. A `*` marks an uncommitted working "
         "tree. CPU and RSS are server-only; the client's CPU is recorded in the "
         "CSV.</sub>"
@@ -715,7 +733,7 @@ def render_comparison(rows, batch):
         return "\n".join(lines)
 
     lines.append(
-        '<p align="center"><img src="charts/compare-all.svg" '
+        f'<p align="center"><img src="{bench_chart('compare-all.svg')}" '
         'alt="µHTTP vs Mongoose vs libmicrohttpd throughput and p99" '
         'width="960"></p>'
     )
@@ -756,7 +774,7 @@ def render_comparison(rows, batch):
     lines.append("#### Footprint")
     lines.append("")
     lines.append(
-        '<p align="center"><img src="charts/footprint.svg" '
+        f'<p align="center"><img src="{bench_chart('footprint.svg')}" '
         'alt="µHTTP vs Mongoose vs libmicrohttpd footprint" width="960"></p>'
     )
     lines.append("")
@@ -811,7 +829,7 @@ def render_compare_summary(rows, batch):
         return "\n".join(lines)
 
     lines.append(
-        '<p align="center"><img src="benchmark/charts/compare.svg" '
+        f'<p align="center"><img src="{readme_chart('compare.svg')}" '
         'alt="µHTTP vs Mongoose vs libmicrohttpd throughput" width="960"></p>'
     )
     lines.append("")
@@ -840,7 +858,7 @@ def render_compare_summary(rows, batch):
 
     lines.append("")
     lines.append(
-        '<p align="center"><img src="benchmark/charts/latency.svg" '
+        f'<p align="center"><img src="{readme_chart('latency.svg')}" '
         'alt="µHTTP vs Mongoose vs libmicrohttpd p99 latency" width="960"></p>'
     )
 
@@ -858,7 +876,7 @@ def render_compare_summary(rows, batch):
 
     lines.append("")
     lines.append(
-        '<p align="center"><img src="benchmark/charts/footprint.svg" '
+        f'<p align="center"><img src="{readme_chart('footprint.svg')}" '
         'alt="µHTTP vs Mongoose vs libmicrohttpd footprint" width="960"></p>'
     )
 
@@ -1184,6 +1202,100 @@ def comparison_legend():
     return [(ENGINE_NAME[e], ENGINE_COLOR[e]) for e in ENGINE_ORDER]
 
 
+HEY_CASES = [("keepalive", 1), ("keepalive", 32), ("close", 32)]
+
+
+def hey_batch(rows, batch=None):
+    batches = {}
+    for r in rows:
+        if r["tool"] != "hey" or not r["batch"]:
+            continue
+        batches.setdefault(r["batch"], []).append(r)
+    if batch and batch in batches:
+        return batch, batches[batch]
+    if not batches:
+        return "", []
+    name = max(batches, key=lambda b: max(r["timestamp"] for r in batches[b]))
+    return name, batches[name]
+
+
+def aggregate_hey(heyrows):
+    groups = {}
+    for r in heyrows:
+        groups.setdefault((r["target"], r["mode"], r["connections"]), []).append(r)
+    out = {}
+    for key, grp in groups.items():
+        out[key] = {
+            "rps": median([r["rps"] for r in grp]),
+            "p50": median([r["p50"] for r in grp]),
+            "p95": median([r["p95"] for r in grp]),
+            "p99": median([r["p99"] for r in grp]),
+            "runs": len(grp),
+        }
+    return out
+
+
+def hey_case_label(mode, conns):
+    return CASE_LABEL.get(f"{mode}-c{conns}-p1", f"{mode} c{conns}").replace("\n", " ")
+
+
+def build_hey_groups(agg, metric):
+    groups = []
+    for mode, conns in HEY_CASES:
+        vals = []
+        for e in ENGINE_ORDER:
+            d = agg.get((e, mode, conns))
+            vals.append(d[metric] if d and d.get(metric) else 0.0)
+        groups.append((CASE_LABEL.get(f"{mode}-c{conns}-p1", f"{mode} c{conns}"), vals))
+    return groups
+
+
+def render_hey_section(rows, batch):
+    name, heyrows = hey_batch(rows, batch)
+    agg = aggregate_hey(heyrows) if heyrows else {}
+    lines = [HEY_START, "### Standard-client cross-check (`hey`)", ""]
+    if not agg:
+        lines.append("No `hey` cross-check recorded yet. Run `./benchmark/hey.sh`.")
+        lines.append(HEY_END)
+        return "\n".join(lines)
+    lines.append(
+        f'<p align="center"><img src="{bench_chart('hey.svg')}" '
+        'alt="µHTTP vs Mongoose vs libmicrohttpd measured with hey" '
+        'width="960"></p>'
+    )
+    lines.append("")
+    lines.append(
+        f"Batch `{esc(name)}` · external tool, no pipelining · medians of the "
+        "repeats."
+    )
+    lines.append("")
+    lines.append("| Case | µHTTP | Mongoose | libmicrohttpd |")
+    lines.append("|:-----|------:|---------:|--------------:|")
+    for mode, conns in HEY_CASES:
+        cells = []
+        for e in ENGINE_ORDER:
+            d = agg.get((e, mode, conns))
+            cells.append(f"{fmt_rps(d['rps'])} req/s" if d else "—")
+        lines.append(f"| {hey_case_label(mode, conns)} | " + " | ".join(cells) + " |")
+    lines.append("")
+    lines.append("| p99 | µHTTP | Mongoose | libmicrohttpd |")
+    lines.append("|:----|------:|---------:|--------------:|")
+    for mode, conns in HEY_CASES:
+        cells = []
+        for e in ENGINE_ORDER:
+            d = agg.get((e, mode, conns))
+            cells.append(f"{fmt_ms(d['p99'])} ms" if d else "—")
+        lines.append(f"| {hey_case_label(mode, conns)} | " + " | ".join(cells) + " |")
+    lines.append("")
+    lines.append(
+        "<sub>External sanity check with `hey`; it does not pipeline, so only "
+        "these cases are comparable. req/s: higher is better; latency: lower is "
+        "better. Host-specific, like the rest of this file.</sub>"
+    )
+    lines.append(HEY_END)
+    return "\n".join(lines)
+
+
 def render_footprint_chart(agg, aria, note=""):
     data = {}
     for e in ENGINE_ORDER:
@@ -1310,7 +1422,7 @@ def version_entries(series, current_version):
             {
                 "disp": f"v{v['label']}",
                 "version": v["version"],
-                "commit": v["commit"],
+                "commit": "",
                 "rps": v["rps"],
                 "p99": v["p99"],
             }
@@ -1327,7 +1439,7 @@ def commit_entries(commits):
         {
             "disp": f"v{c['version']}",
             "version": c["version"],
-            "commit": c["commit"],
+            "commit": "",
             "rps": c["rps"],
             "p99": c["p99"],
         }
@@ -1350,6 +1462,8 @@ def main():
     args = ap.parse_args()
 
     current = args.version if args.version is not None else read_current_version()
+    global CHART_SUBDIR
+    CHART_SUBDIR = norm_ver(current)
     rows = load_rows(args.csv)
     series = aggregate_series(rows, args.target, args.tool)
     commits = aggregate_commits(rows, args.target, args.tool)
@@ -1358,6 +1472,7 @@ def main():
     history = render_history(rows, args.target, args.tool, args.history_limit)
     comparison = render_comparison(rows, args.batch)
     summary = render_compare_summary(rows, args.batch)
+    hey_section = render_hey_section(rows, args.batch)
 
     batch_name, batch_rows = comparison_batch(rows, args.batch)
     agg = aggregate_comparison(batch_rows) if batch_rows else []
@@ -1399,9 +1514,20 @@ def main():
             agg, "µHTTP vs Mongoose vs libmicrohttpd footprint"
         ),
     }
-    os.makedirs(args.charts_dir, exist_ok=True)
+    hey_name, heyrows = hey_batch(rows, args.batch)
+    hey_agg = aggregate_hey(heyrows) if heyrows else {}
+    charts[HEY_CHART] = render_compare_chart(
+        [
+            ("throughput (higher is better)", "req/s", build_hey_groups(hey_agg, "rps")),
+            ("p99 latency (lower is better)", "ms", build_hey_groups(hey_agg, "p99")),
+        ],
+        legend,
+        "µHTTP vs Mongoose vs libmicrohttpd — hey cross-check",
+    )
+    out_dir = os.path.join(args.charts_dir, CHART_SUBDIR) if CHART_SUBDIR else args.charts_dir
+    os.makedirs(out_dir, exist_ok=True)
     for name, content in charts.items():
-        with open(os.path.join(args.charts_dir, name), "w") as fh:
+        with open(os.path.join(out_dir, name), "w") as fh:
             fh.write(content)
 
     if update_block(args.readme, version_table, START, END):
@@ -1409,6 +1535,7 @@ def main():
         update_block(args.readme, summary, COMPARE_START, COMPARE_END)
         update_block(BENCH_README_PATH, history, HISTORY_START, HISTORY_END)
         update_block(BENCH_README_PATH, comparison, COMPARISON_START, COMPARISON_END)
+        update_block(BENCH_README_PATH, hey_section, HEY_START, HEY_END)
         print(
             f"report: wrote {len(charts)} charts to "
             f"{os.path.relpath(args.charts_dir, ROOT)}; updated "
