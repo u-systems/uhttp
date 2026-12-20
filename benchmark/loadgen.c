@@ -500,9 +500,6 @@ static void conn_on_readable(conn_t *c) {
     ssize_t n = recv(c->fd, c->rbuf + c->rlen, RBUF_SIZE - c->rlen, 0);
     if (n > 0) {
         c->rlen += (size_t)n;
-        int quickack = 1;
-        setsockopt(c->fd, IPPROTO_TCP, TCP_QUICKACK, &quickack,
-                   sizeof quickack);
     } else if (n == 0) {
         if (c->state == ST_READING && c->pending > 0) count_error(E_EOF);
         close_conn(c);
