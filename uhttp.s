@@ -69,6 +69,9 @@
 .equ IORING_OP_RECV,         27
 .equ AT_FDCWD,               -100
 .equ MSG_NOSIGNAL,           0x4000
+.equ MSG_DONTWAIT,           0x40
+.equ MSG_MORE,               0x8000
+.equ IOSQE_CQE_SKIP_SUCCESS, (1 << 6)
 # Size of one submission queue: enough for a full CQ drain that starts an
 # open and a close per connection, plus pending sends.
 .equ RING_ENTRIES,           256
@@ -138,6 +141,7 @@ slot_resp_body_len: .zero (MAX_CONN * 8)
 slot_resp_sent:     .zero (MAX_CONN * 8)
 slot_resp_file_off: .zero (MAX_CONN * 8)
 slot_resp_consumed: .zero (MAX_CONN * 8)
+slot_coalesce_cnt:  .zero (MAX_CONN * 8)
 
 .align 64
 slot_statbuf:  .zero (MAX_CONN * 256)
@@ -837,6 +841,7 @@ status_lookup_table:
 .equ SYS_WRITE,       1
 .equ SYS_PREAD64,    17
 .equ SYS_CLOSE,       3
+.equ SYS_SENDTO,     44
 .equ SYS_FSTAT,       5
 .equ SYS_WRITEV,     20
 .equ SYS_SENDFILE,   40
@@ -1423,6 +1428,7 @@ ring_submit_close_file:
     mov ebx, edi
     call ring_get_sqe
     mov byte ptr [rcx + 0], IORING_OP_CLOSE
+    mov byte ptr [rcx + 1], IOSQE_CQE_SKIP_SUCCESS
     mov [rcx + 4], ebx
     mov qword ptr [rcx + 32], RING_OP_CLOSE
     pop rbx
@@ -1439,6 +1445,8 @@ async_submit_send:
     push r14
     push r15
     mov r12, rdi
+    LOAD_ADDR rax, slot_coalesce_cnt
+    mov qword ptr [rax + r12*8], 0
     mov r13, rsi
     mov r14, rdx
     mov rax, r12
@@ -1610,11 +1618,11 @@ async_maybe_send:
     mov [rdx + r12*8], rax
     LOAD_ADDR rdx, slot_resp_sent
     mov qword ptr [rdx + r12*8], 0
+    mov rsi, rbp
     mov rdx, rbx
     add rdx, rax                     # header + body length
-    mov rsi, rbp
     mov rdi, r12
-    call async_submit_send
+    call async_try_send
     jmp .Lams_return
 
 .Lams_read_fail:
@@ -1626,7 +1634,7 @@ async_maybe_send:
     mov rsi, rbp
     mov rdx, rdi
     mov rdi, r12
-    call async_submit_send
+    call async_try_send
     jmp .Lams_return
 
 .Lams_not_found:
@@ -1667,9 +1675,325 @@ async_maybe_send:
     mov rsi, rbp
     mov rdx, rdi
     mov rdi, r12
-    call async_submit_send
+    call async_try_send
 
 .Lams_return:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+# ------------------------------------------------------------------------------
+# async_finish_response(slot=rdi): current response is fully sent.
+# ------------------------------------------------------------------------------
+async_finish_response:
+    push r12
+    push r13
+    mov r12, rdi
+    LOAD_ADDR rax, slot_resp_flags
+    mov rdx, [rax + r12*8]
+    test rdx, RESP_F_KEEPALIVE
+    jz .Lafr_close_socket
+    mov qword ptr [rax + r12*8], 0
+
+    LOAD_ADDR rax, slot_resp_consumed
+    mov rdx, [rax + r12*8]
+    LOAD_ADDR rax, conn_len
+    movzx r13d, word ptr [rax + r12*2]
+    sub r13d, edx
+    mov rax, r12
+    shl rax, 11
+    LOAD_ADDR rdi, req_buffers
+    add rdi, rax
+    lea rsi, [rdi + rdx]
+    mov ecx, r13d
+    rep movsb
+    LOAD_ADDR rax, conn_len
+    mov word ptr [rax + r12*2], r13w
+
+    mov rdi, r12
+    call process_pipeline
+    cmp eax, 1
+    jne .Lafr_done
+    mov rdi, r12
+    call ring_arm_recv
+    jmp .Lafr_done
+
+.Lafr_close_socket:
+    mov qword ptr [rax + r12*8], 0
+    mov rdi, r12
+    call conn_close
+
+.Lafr_done:
+    pop r13
+    pop r12
+    ret
+
+# ------------------------------------------------------------------------------
+# async_chunk_done(slot=rdi): current SEND chunk is fully sent.
+# Advances the file offset, reads and sends the next chunk, or finishes.
+# ------------------------------------------------------------------------------
+async_chunk_done:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+
+    LOAD_ADDR rax, slot_resp_body_len
+    mov r13, [rax + r12*8]
+    LOAD_ADDR rax, slot_resp_file_off
+    mov r14, [rax + r12*8]
+    add r14, r13
+    mov [rax + r12*8], r14
+
+    LOAD_ADDR rax, slot_resp_fd
+    mov r15, [rax + r12*8]
+    test r15, r15
+    js .Lacd_finish
+
+    LOAD_ADDR rax, slot_resp_size
+    mov rbx, [rax + r12*8]
+    cmp r14, rbx
+    jae .Lacd_close_file
+
+    mov rdx, rbx
+    sub rdx, r14
+    cmp rdx, RESP_BUF_SIZE
+    jbe .Lacd_len_ok
+    mov edx, RESP_BUF_SIZE
+.Lacd_len_ok:
+    mov rdi, r15
+    LOAD_ADDR rsi, slot_resp_buf
+    mov rax, r12
+    shl rax, 11
+    add rsi, rax
+    mov r10, r14
+    mov eax, SYS_PREAD64
+    syscall
+    test rax, rax
+    jle .Lacd_abort
+
+    LOAD_ADDR rcx, slot_resp_hdr_len
+    mov qword ptr [rcx + r12*8], 0
+    LOAD_ADDR rcx, slot_resp_body_len
+    mov [rcx + r12*8], rax
+    LOAD_ADDR rcx, slot_resp_sent
+    mov qword ptr [rcx + r12*8], 0
+
+    mov rdx, rax
+    mov rdi, r12
+    LOAD_ADDR rsi, slot_resp_buf
+    mov rax, r12
+    shl rax, 11
+    add rsi, rax
+    call async_submit_send
+    jmp .Lacd_done
+
+.Lacd_close_file:
+    mov edi, r15d
+    call ring_submit_close_file
+    LOAD_ADDR rax, slot_resp_fd
+    mov qword ptr [rax + r12*8], -1
+
+.Lacd_finish:
+    mov rdi, r12
+    call async_finish_response
+    jmp .Lacd_done
+
+.Lacd_abort:
+    mov rdi, r12
+    call async_abort
+
+.Lacd_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+# ------------------------------------------------------------------------------
+# slot_next_complete(slot=rdi) -> eax = 1 if a complete next request is buffered.
+# Parses the next request in place into the slot's request struct.
+# ------------------------------------------------------------------------------
+slot_next_complete:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    LOAD_ADDR rax, conn_len
+    movzx r14d, word ptr [rax + r12*2]
+    LOAD_ADDR rax, slot_resp_consumed
+    mov r15d, [rax + r12*8]
+    sub r14d, r15d
+    cmp r14d, 4
+    jb .Lsnc_no
+    mov rax, r12
+    shl rax, 11
+    LOAD_ADDR r13, req_buffers
+    add r13, rax
+    add r13, r15
+    lea rdx, [r13 + r14 - 4]
+    mov rsi, r13
+.Lsnc_scan:
+    cmp rsi, rdx
+    ja .Lsnc_no
+    cmp dword ptr [rsi], 0x0a0d0a0d
+    je .Lsnc_found
+    inc rsi
+    jmp .Lsnc_scan
+.Lsnc_found:
+    mov rbx, r12
+    shl rbx, 6
+    LOAD_ADDR rax, req_structs
+    add rbx, rax
+    mov ecx, [rbx + REQ_OFF_CLIENT_FD]
+    mov rdi, rbx
+    mov rsi, r13
+    mov rdx, r14
+    call http_parse_request
+    mov rcx, REQ_F_ERR_MASK
+    test rax, rcx
+    jnz .Lsnc_no
+    movzx eax, word ptr [rbx + REQ_OFF_BODY_OFF]
+    mov edx, [rbx + REQ_OFF_BODY_LEN]
+    add rax, rdx
+    test rax, rax
+    jz .Lsnc_no
+    cmp rax, MAX_REQUEST_SIZE
+    ja .Lsnc_no
+    cmp rax, r14
+    ja .Lsnc_no
+    mov eax, 1
+    jmp .Lsnc_done
+.Lsnc_no:
+    xor eax, eax
+.Lsnc_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ------------------------------------------------------------------------------
+# async_try_send(slot=rdi): attempt the pending response chunk synchronously.
+# A full send finishes immediately; partial/EAGAIN falls back to the ring.
+# ------------------------------------------------------------------------------
+async_try_send:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+
+    LOAD_ADDR rax, slot_resp_hdr_len
+    mov rbx, [rax + r12*8]
+    LOAD_ADDR rax, slot_resp_body_len
+    add rbx, [rax + r12*8]             # total bytes in current chunk
+    LOAD_ADDR rax, slot_resp_sent
+    mov r13, [rax + r12*8]             # bytes already sent
+    cmp r13, rbx
+    jae .Lats_chunk_done
+
+    LOAD_ADDR r14, slot_resp_buf
+    mov rax, r12
+    shl rax, 11
+    add r14, rax
+
+    # Coalesce adjacent pipelined responses with MSG_MORE up to 16 at a time.
+    # Coalesce adjacent pipelined responses with MSG_MORE up to 16 at a time.
+    # A lone response (no complete next request buffered) keeps the async ring
+    # send, so keep-alive p1 stays on the pre-coalescing path. The final
+    # response of a coalesced batch flushes synchronously without MSG_MORE.
+    LOAD_ADDR rax, conn_len
+    movzx eax, word ptr [rax + r12*2]
+    LOAD_ADDR rcx, slot_resp_consumed
+    cmp eax, [rcx + r12*8]
+    jbe .Lats_no_next
+    mov rdi, r12
+    call slot_next_complete
+    test eax, eax
+    jz .Lats_no_next
+    LOAD_ADDR rcx, slot_coalesce_cnt
+    mov rax, [rcx + r12*8]
+    cmp rax, 15
+    jae .Lats_flush_sync
+    inc rax
+    mov [rcx + r12*8], rax
+    mov r10d, (MSG_NOSIGNAL | MSG_DONTWAIT | MSG_MORE)
+    jmp .Lats_sync_send
+
+.Lats_no_next:
+    LOAD_ADDR rcx, slot_coalesce_cnt
+    cmp qword ptr [rcx + r12*8], 0
+    je .Lats_async_plain
+.Lats_flush_sync:
+    LOAD_ADDR rcx, slot_coalesce_cnt
+    mov qword ptr [rcx + r12*8], 0
+    mov r10d, (MSG_NOSIGNAL | MSG_DONTWAIT)
+
+.Lats_sync_send:
+    mov rax, r12
+    shl rax, 6
+    LOAD_ADDR r15, req_structs
+    mov edi, [r15 + rax + REQ_OFF_CLIENT_FD]
+    lea rsi, [r14 + r13]
+    mov rdx, rbx
+    sub rdx, r13
+    xor r8d, r8d
+    xor r9d, r9d
+    mov eax, SYS_SENDTO
+    syscall
+    test rax, rax
+    jle .Lats_send_err
+
+    add r13, rax
+    LOAD_ADDR rcx, slot_resp_sent
+    mov [rcx + r12*8], r13
+    cmp r13, rbx
+    jae .Lats_chunk_done
+    jmp .Lats_async
+
+.Lats_async_plain:
+    lea rsi, [r14 + r13]
+    mov rdx, rbx
+    sub rdx, r13
+    mov rdi, r12
+    call async_submit_send
+    jmp .Lats_done
+
+.Lats_chunk_done:
+    mov rdi, r12
+    call async_chunk_done
+    jmp .Lats_done
+
+.Lats_send_err:
+    cmp eax, -11                       # -EAGAIN: hand the rest to the ring
+    je .Lats_async
+    mov rdi, r12
+    call async_abort
+    jmp .Lats_done
+
+.Lats_async:
+    lea rsi, [r14 + r13]
+    mov rdx, rbx
+    sub rdx, r13
+    mov rdi, r12
+    call async_submit_send
+
+.Lats_done:
     pop r15
     pop r14
     pop r13
@@ -1760,61 +2084,9 @@ async_send_cqe:
     cmp r14, rbx
     jb .Lasc_resend
 
-    LOAD_ADDR rax, slot_resp_file_off
-    mov r15, [rax + r12*8]
-    LOAD_ADDR rax, slot_resp_body_len
-    add r15, [rax + r12*8]
-    LOAD_ADDR rax, slot_resp_file_off
-    mov [rax + r12*8], r15
-    LOAD_ADDR rax, slot_resp_fd
-    mov rbx, [rax + r12*8]
-    test rbx, rbx
-    js .Lasc_finish
-    LOAD_ADDR rax, slot_resp_size
-    mov rdx, [rax + r12*8]
-    cmp r15, rdx
-    jae .Lasc_file_done
-
-    mov rax, rdx
-    sub rax, r15
-    cmp rax, RESP_BUF_SIZE
-    jbe .Lasc_next_read_len
-    mov eax, RESP_BUF_SIZE
-.Lasc_next_read_len:
-    LOAD_ADDR rcx, slot_resp_hdr_len
-    mov qword ptr [rcx + r12*8], 0
-    LOAD_ADDR rcx, slot_resp_body_len
-    mov qword ptr [rcx + r12*8], 0
-    LOAD_ADDR rcx, slot_resp_sent
-    mov qword ptr [rcx + r12*8], 0
-    mov rdi, rbx                     # fd
-    LOAD_ADDR rsi, slot_resp_buf
-    mov r8, r12
-    shl r8, 11
-    add rsi, r8
-    mov rdx, rax                     # count
-    mov r10, r15                     # file offset
-    mov eax, SYS_PREAD64
-    syscall
-    test rax, rax
-    jle .Lasc_abort
-    LOAD_ADDR rcx, slot_resp_body_len
-    mov [rcx + r12*8], rax
-    LOAD_ADDR rsi, slot_resp_buf
-    mov rcx, r12
-    shl rcx, 11
-    add rsi, rcx
-    mov rdx, rax                     # length
     mov rdi, r12
-    call async_submit_send
+    call async_chunk_done
     jmp .Lasc_done
-
-.Lasc_file_done:
-    mov edi, ebx
-    call ring_submit_close_file
-    LOAD_ADDR rax, slot_resp_fd
-    mov qword ptr [rax + r12*8], -1
-    jmp .Lasc_finish
 
 .Lasc_send_err:
     cmp r13d, -11                    # -EAGAIN: retry the same chunk
@@ -1825,7 +2097,6 @@ async_send_cqe:
     mov rbx, [rax + r12*8]
     LOAD_ADDR rax, slot_resp_body_len
     add rbx, [rax + r12*8]
-    jmp .Lasc_resend
 .Lasc_resend:
     mov rdx, rbx
     sub rdx, r14
@@ -1836,43 +2107,6 @@ async_send_cqe:
     add rsi, r14
     mov rdi, r12
     call async_submit_send
-    jmp .Lasc_done
-
-.Lasc_finish:
-    LOAD_ADDR rax, slot_resp_flags
-    mov rdx, [rax + r12*8]
-    test rdx, RESP_F_KEEPALIVE
-    jz .Lasc_close_socket
-    mov qword ptr [rax + r12*8], 0
-
-    # Compact the consumed request out of the slot buffer and continue.
-    LOAD_ADDR rax, slot_resp_consumed
-    mov rdx, [rax + r12*8]
-    LOAD_ADDR rax, conn_len
-    movzx r15d, word ptr [rax + r12*2]
-    sub r15d, edx
-    mov rax, r12
-    shl rax, 11
-    LOAD_ADDR rdi, req_buffers
-    add rdi, rax
-    lea rsi, [rdi + rdx]
-    mov ecx, r15d
-    rep movsb
-    LOAD_ADDR rax, conn_len
-    mov word ptr [rax + r12*2], r15w
-
-    mov rdi, r12
-    call process_pipeline
-    cmp eax, 1
-    jne .Lasc_done
-    mov rdi, r12
-    call ring_arm_recv
-    jmp .Lasc_done
-
-.Lasc_close_socket:
-    mov qword ptr [rax + r12*8], 0
-    mov rdi, r12
-    call conn_close
     jmp .Lasc_done
 
 .Lasc_abort:
@@ -1913,6 +2147,8 @@ ring_new_conn:
     mov qword ptr [rax + r12*8], 0
     LOAD_ADDR rax, slot_resp_fd
     mov qword ptr [rax + r12*8], -1
+    LOAD_ADDR rax, slot_coalesce_cnt
+    mov qword ptr [rax + r12*8], 0
 
     SETSOCKOPT_SNDTIMEO r13
     SETSOCKOPT_NODELAY r13
@@ -2187,6 +2423,8 @@ conn_close:
     shl rax, 6
     LOAD_ADDR rbx, req_structs
     add rbx, rax
+    LOAD_ADDR rax, slot_coalesce_cnt
+    mov qword ptr [rax + r12*8], 0
 
     mov edi, [rbx + REQ_OFF_CLIENT_FD]
     test edi, edi

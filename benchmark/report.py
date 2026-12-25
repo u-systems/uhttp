@@ -34,6 +34,7 @@ CSV_PATH = os.path.join(ROOT, "benchmark", "data", "results.csv")
 CHART_DIR = os.path.join(ROOT, "benchmark", "charts")
 VERSIONS_CHART = "versions.svg"
 VERSIONS_ALL_CHART = "versions-all.svg"
+VERSIONCMP_CHART = "versions-compare.svg"
 COMPARE_CHART = "compare.svg"
 COMPARE_ALL_CHART = "compare-all.svg"
 LATENCY_CHART = "latency.svg"
@@ -58,6 +59,10 @@ START = "<!-- BENCHMARK_START -->"
 END = "<!-- BENCHMARK_END -->"
 HISTORY_START = "<!-- BENCHMARK_HISTORY_START -->"
 HISTORY_END = "<!-- BENCHMARK_HISTORY_END -->"
+VERSIONCMP_START = "<!-- VERSIONCOMPARE_START -->"
+VERSIONCMP_END = "<!-- VERSIONCOMPARE_END -->"
+VERSIONCMP_FULL_START = "<!-- VERSIONCOMPARE_FULL_START -->"
+VERSIONCMP_FULL_END = "<!-- VERSIONCOMPARE_FULL_END -->"
 COMPARE_START = "<!-- COMPARE_SUMMARY_START -->"
 COMPARE_END = "<!-- COMPARE_SUMMARY_END -->"
 COMPARISON_START = "<!-- COMPARISON_START -->"
@@ -307,6 +312,7 @@ def version_rows(rows, target, tool):
         and r["mode"] == "keepalive"
         and r["connections"] == 32
         and r["pipeline"] == 1
+        and not r["label"].startswith(VERSIONCMP_PREFIX)
         and (host is None or (r["host_model"] or "unknown") == host)
     ]
     preferred = [r for r in base if r["label"].startswith("uhttp-version")]
@@ -637,7 +643,9 @@ def render_version_table(series, current_version, limit):
         f"<sub>Median of standard runs per minor version · {esc(tools or DEFAULT_TOOL)} · "
         f"{fmt_int(conns)} connections · {fmt_int(workers)} workers · "
         f"updated {now}. Δ is relative to the previous minor version. Throughput: "
-        "higher is better; p95, p99 and RSS: lower is better. Earlier "
+        "higher is better; p95, p99 and RSS: lower is better. This is the "
+        "standard keep-alive p1 workload only; the full per-case release matrix "
+        "is in the Version over version table. Earlier "
         "python-asyncio rows stay in the CSV but are excluded from this table. "
         "Run `benchmark/run.sh` on your own hardware for comparable numbers."
         "</sub>"
@@ -814,6 +822,199 @@ def render_comparison(rows, batch):
         "this comparison builds the plain HTTP servers.</sub>"
     )
     lines.append(COMPARISON_END)
+    return "\n".join(lines)
+
+
+VERSIONCMP_PREFIX = "uhttp-vcmp-"
+VERSIONCMP_CASES = ["keepalive-c1-p1", "keepalive-c32-p1",
+                    "keepalive-c32-p16", "close-c32-p1"]
+
+
+def versioncmp_batch(rows, batch=None):
+    candidates = {}
+    for r in rows:
+        if r["target"] != "uhttp" or not r["batch"]:
+            continue
+        if not r["label"].startswith(VERSIONCMP_PREFIX):
+            continue
+        candidates.setdefault(r["batch"], []).append(r)
+    if batch and batch in candidates:
+        return batch, candidates[batch]
+    if not candidates:
+        return "", []
+    name = max(candidates, key=lambda b: max(r["timestamp"] for r in candidates[b]))
+    return name, candidates[name]
+
+
+def aggregate_versioncmp(rows):
+    groups = {}
+    for r in rows:
+        groups.setdefault((r["version"], case_suffix(r)), []).append(r)
+    agg = {}
+    for key, grp in groups.items():
+        latest = max(grp, key=lambda r: r["timestamp"])
+        agg[key] = {
+            "version": latest["version"],
+            "case": case_suffix(latest),
+            "rps": median([r["rps"] for r in grp]),
+            "p50": median([r["p50"] for r in grp]),
+            "p90": median([r["p90"] for r in grp]),
+            "p95": median([r["p95"] for r in grp]),
+            "p99": median([r["p99"] for r in grp]),
+            "p999": median([r["p999"] for r in grp]),
+            "cpu": median([r["cpu"] for r in grp]),
+            "rss": median([r["rss_peak"] for r in grp]),
+            "binary_bytes": median([r["binary_bytes"] for r in grp]),
+            "errors": median([r["errors"] for r in grp]),
+            "runs": len(grp),
+            "host_cpus": latest["host_cpus"],
+            "host_model": latest["host_model"],
+            "payload": latest["payload_bytes"],
+        }
+    return agg
+
+
+def versioncmp_versions(agg):
+    return sorted({v["version"] for v in agg.values()},
+                  key=lambda v: semver_key(v) or (0, 0, 0))
+
+
+def versioncmp_legend(vers):
+    palette = ["#4b5261", "#7a8290", "#ff9a5c", "#ff5a1f"]
+    n = len(vers)
+    out = []
+    for i, v in enumerate(vers):
+        color = C_ACCENT if i == n - 1 else palette[i % len(palette)]
+        out.append((f"v{v}", color))
+    return out
+
+
+def build_versioncmp_groups(agg, vers, metric):
+    groups = []
+    for case in VERSIONCMP_CASES:
+        vals = []
+        for v in vers:
+            d = agg.get((v, case))
+            vals.append(d[metric] if d else 0.0)
+        groups.append((CASE_LABEL.get(case, case), vals))
+    return groups
+
+
+def versioncmp_meta(agg):
+    if not agg:
+        return ""
+    sample = next(iter(agg.values()))
+    bits = []
+    if sample["host_cpus"]:
+        bits.append(f"{sample['host_cpus']} vCPU")
+    if sample["host_model"]:
+        bits.append(sample["host_model"])
+    if sample["payload"]:
+        bits.append(f"{int(sample['payload'])} B static file")
+    return " · ".join(bits)
+
+
+def render_version_summary(rows, batch):
+    name, batch_rows = versioncmp_batch(rows, batch)
+    agg = aggregate_versioncmp(batch_rows) if batch_rows else {}
+    lines = [VERSIONCMP_START, "### Version over version", ""]
+    if not agg:
+        lines.append(
+            "No version comparison recorded yet. Run `./benchmark/versions.sh`."
+        )
+        lines.append(VERSIONCMP_END)
+        return "\n".join(lines)
+    vers = versioncmp_versions(agg)
+    lines.append(
+        f'<p align="center"><img src="{readme_chart('versions-compare.svg')}" '
+        'alt="µHTTP throughput and p99 by release" width="960"></p>'
+    )
+    lines.append("")
+    lines.append(
+        f"Batch `{esc(name)}` · same C load generator for every release · "
+        "one worker, server pinned to CPU 0 and client to CPU 1 · medians of "
+        "the repeats."
+    )
+    lines.append("")
+    lines.append("| Version | keep-alive 1 conn | keep-alive 32 conns | pipeline 16 | close 32 conns |")
+    lines.append("|:--------|------------------:|--------------------:|------------:|---------------:|")
+    for v in vers:
+        cells = []
+        for case in VERSIONCMP_CASES:
+            d = agg.get((v, case))
+            cells.append(f"{fmt_rps(d['rps'])} req/s" if d else "-")
+        lines.append(f"| v{v} | " + " | ".join(cells) + " |")
+    lines.append("")
+    lines.append("| p99 | keep-alive 1 conn | keep-alive 32 conns | pipeline 16 | close 32 conns |")
+    lines.append("|:----|------------------:|--------------------:|------------:|---------------:|")
+    for v in vers:
+        cells = []
+        for case in VERSIONCMP_CASES:
+            d = agg.get((v, case))
+            cells.append(f"{fmt_ms(d['p99'])} ms" if d else "-")
+        lines.append(f"| v{v} | " + " | ".join(cells) + " |")
+    lines.append("")
+    lines.append(
+        "<sub>Every release is rebuilt from its own commit and re-measured "
+        "with the current load generator, so TCP_NODELAY / ACK behaviour "
+        "changes cannot flatter an old version. A `-` means the run stalled "
+        "below the 1000 req/s floor: v0.1.0 keep-alive stalls without the old "
+        "client's TCP_QUICKACK, which is where the historical 282k p16 figure "
+        "came from. Full p50/p90/p95/p99/p99.9, CPU, RSS and per-case detail: "
+        "[`benchmark/README.md`](benchmark/README.md).</sub>"
+    )
+    lines.append(VERSIONCMP_END)
+    return "\n".join(lines)
+
+
+def render_version_comparison(rows, batch):
+    name, batch_rows = versioncmp_batch(rows, batch)
+    agg = aggregate_versioncmp(batch_rows) if batch_rows else {}
+    lines = [VERSIONCMP_FULL_START, "### Version over version", ""]
+    if not agg:
+        lines.append(
+            "No version comparison recorded yet. Run `./benchmark/versions.sh`."
+        )
+        lines.append(VERSIONCMP_FULL_END)
+        return "\n".join(lines)
+    vers = versioncmp_versions(agg)
+    lines.append(
+        f'<p align="center"><img src="{bench_chart('versions-compare.svg')}" '
+        'alt="µHTTP throughput and p99 by release" width="960"></p>'
+    )
+    lines.append("")
+    meta = versioncmp_meta(agg)
+    if meta:
+        lines.append(f"Batch `{esc(name)}` · {esc(meta)} · medians of the repeats.")
+        lines.append("")
+    lines.append(
+        "| Version | Case | req/s | p50 | p90 | p95 | p99 | p99.9 | CPU s | "
+        "RSS peak | Bin | Errors |"
+    )
+    lines.append(
+        "|:--------|:-----|------:|----:|----:|----:|----:|------:|------:|"
+        "--------:|----:|-------:|"
+    )
+    for v in vers:
+        for case in VERSIONCMP_CASES:
+            d = agg.get((v, case))
+            if not d:
+                continue
+            lines.append(
+                f"| v{v} | {CASE_LABEL.get(case, case).replace(chr(10), ' ')} | "
+                f"{fmt_rps(d['rps'])} | {fmt_ms(d['p50'])} | {fmt_ms(d['p90'])} | "
+                f"{fmt_ms(d['p95'])} | {fmt_ms(d['p99'])} | {fmt_ms(d['p999'])} | "
+                f"{fmt_cpu(d['cpu'])} | {fmt_kb(d['rss'])} | "
+                f"{fmt_size(d['binary_bytes'])} | {fmt_int(d['errors'])} |"
+            )
+    lines.append("")
+    lines.append(
+        "<sub>Every release is rebuilt from its own commit and driven by the "
+        "same C load generator on the same host, one worker, server pinned to "
+        "CPU 0 and client to CPU 1. The standard 4-worker p1 numbers used for "
+        "the minor-version table are recorded separately by run.sh.</sub>"
+    )
+    lines.append(VERSIONCMP_FULL_END)
     return "\n".join(lines)
 
 
@@ -1473,10 +1674,16 @@ def main():
     comparison = render_comparison(rows, args.batch)
     summary = render_compare_summary(rows, args.batch)
     hey_section = render_hey_section(rows, args.batch)
+    version_summary = render_version_summary(rows, args.batch)
+    version_full = render_version_comparison(rows, args.batch)
 
     batch_name, batch_rows = comparison_batch(rows, args.batch)
     agg = aggregate_comparison(batch_rows) if batch_rows else []
     legend = comparison_legend()
+    vcmp_name, vcmp_rows = versioncmp_batch(rows, args.batch)
+    vcmp_agg = aggregate_versioncmp(vcmp_rows) if vcmp_rows else {}
+    vcmp_vers = versioncmp_versions(vcmp_agg)
+    vcmp_legend = versioncmp_legend(vcmp_vers)
     v_entries, v_hi = version_entries(series, current)
     c_entries = commit_entries(commits)
     c_hi = len(c_entries) - 1 if c_entries else None
@@ -1524,6 +1731,16 @@ def main():
         legend,
         "µHTTP vs Mongoose vs libmicrohttpd - hey cross-check",
     )
+    charts[VERSIONCMP_CHART] = render_compare_chart(
+        [
+            ("throughput (higher is better)", "req/s",
+             build_versioncmp_groups(vcmp_agg, vcmp_vers, "rps")),
+            ("p99 latency (lower is better)", "ms",
+             build_versioncmp_groups(vcmp_agg, vcmp_vers, "p99")),
+        ],
+        vcmp_legend,
+        "µHTTP throughput and p99 by release",
+    )
     out_dir = os.path.join(args.charts_dir, CHART_SUBDIR) if CHART_SUBDIR else args.charts_dir
     os.makedirs(out_dir, exist_ok=True)
     for name, content in charts.items():
@@ -1532,8 +1749,10 @@ def main():
 
     if update_block(args.readme, version_table, START, END):
         update_version_mark(args.readme, current)
+        update_block(args.readme, version_summary, VERSIONCMP_START, VERSIONCMP_END)
         update_block(args.readme, summary, COMPARE_START, COMPARE_END)
         update_block(BENCH_README_PATH, history, HISTORY_START, HISTORY_END)
+        update_block(BENCH_README_PATH, version_full, VERSIONCMP_FULL_START, VERSIONCMP_FULL_END)
         update_block(BENCH_README_PATH, comparison, COMPARISON_START, COMPARISON_END)
         update_block(BENCH_README_PATH, hey_section, HEY_START, HEY_END)
         print(
