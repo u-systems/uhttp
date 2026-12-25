@@ -36,21 +36,52 @@
 # Max size: 2 KB. Remember: req_buffers is 128 KB by default!
 .equ MAX_REQUEST_SIZE, MAX_HEADER_SIZE + MAX_BODY_SIZE
 
-# Linux epoll / socket flags
-.equ EPOLLIN,          0x001
-.equ EPOLLOUT,         0x004
-.equ EPOLLERR,         0x008
-.equ EPOLLHUP,         0x010
-.equ EPOLLRDHUP,       0x2000
-.equ EPOLL_CTL_ADD,    1
-.equ EPOLL_CTL_DEL,    2
+# Linux socket flags
 .equ SOCK_NONBLOCK,    0x800
-.equ MSG_DONTWAIT,     0x40
 .equ SO_SNDTIMEO,      21
 .equ SEND_TIMEOUT_S,   10
 .equ IPPROTO_TCP,      6
 .equ TCP_NODELAY,      1
-.equ EAGAIN_NEG,       -11
+
+# io_uring
+.equ SYS_IO_URING_SETUP,     425
+.equ SYS_IO_URING_ENTER,     426
+.equ SYS_MMAP,               9
+.equ SYS_TIMERFD_CREATE,     283
+.equ SYS_TIMERFD_SETTIME,    286
+.equ PROT_READ_WRITE,        3
+.equ MAP_SHARED_POPULATE,    0x8001
+.equ CLOCK_MONOTONIC,        1
+.equ TFD_NONBLOCK,           0x800
+.equ IORING_ENTER_GETEVENTS, 1
+.equ IORING_OFF_SQ_RING,     0
+.equ IORING_OFF_CQ_RING,     0x8000000
+.equ IORING_OFF_SQES,        0x10000000
+.equ IORING_SETUP_COOP_TASKRUN,   (1 << 8)
+.equ IORING_SETUP_SINGLE_ISSUER,  (1 << 12)
+.equ IORING_SETUP_DEFER_TASKRUN,  (1 << 13)
+.equ RING_SETUP_FLAGS,            (IORING_SETUP_COOP_TASKRUN | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN)
+.equ IORING_OP_ACCEPT,       13
+.equ IORING_OP_OPENAT,       18
+.equ IORING_OP_CLOSE,        19
+.equ IORING_OP_READ,         22
+.equ IORING_OP_SEND,         26
+.equ IORING_OP_RECV,         27
+.equ AT_FDCWD,               -100
+.equ MSG_NOSIGNAL,           0x4000
+# Size of one submission queue: enough for a full CQ drain that starts an
+# open and a close per connection, plus pending sends.
+.equ RING_ENTRIES,           256
+.equ RESP_BUF_SIZE,          2048
+# user_data tag in the low byte: op | (slot << 8)
+.equ RING_OP_ACCEPT,         1
+.equ RING_OP_RECV,           2
+.equ RING_OP_TIMER,          3
+.equ RING_OP_OPEN,           4
+.equ RING_OP_SEND,           5
+.equ RING_OP_CLOSE,          6
+.equ RESP_F_KEEPALIVE,       (1 << 0)
+.equ RESP_F_ACTIVE,          (1 << 1)
 
 # ==============================================================================
 # BSS DATA
@@ -70,21 +101,47 @@ req_structs: .zero (64 * 64)        # 4 KB: 64 cache-line aligned structs
 req_buffers: .zero (64 * 2048)      # 128 KB: 64 raw request buffers (2 KB each)
 
 # ------------------------------------------------------------------------------
-# Event-loop state (one private copy per worker process after fork)
+# io_uring state (one private ring per worker process after fork)
+#
+# The completion queue is the only source of events: the worker submits SQEs for
+# accept, recv and a periodic idle-reap timer, then blocks in io_uring_enter
+# waiting for CQEs. No epoll, no readiness polling.
 # ------------------------------------------------------------------------------
 .align 64
 conn_len: .zero (MAX_CONN * 2)      # Bytes buffered per connection slot
 
 .align 8
 worker_lfd: .quad 0                 # This worker's listening socket
-worker_epfd: .quad 0                # This worker's epoll instance
-epoll_n: .quad 0                    # Events returned by the last epoll_wait
-epoll_i: .quad 0                    # Current event index
+ring_fd:        .quad 0             # io_uring instance fd
+ring_sq_head:   .quad 0             # &sq.head (kernel advances)
+ring_sq_tail:   .quad 0             # &sq.tail (we advance)
+ring_sq_array:  .quad 0             # sq.array[] (u32 indices)
+ring_sq_mask:   .quad 0             # sq ring mask
+ring_sq_pending:.quad 0             # SQEs queued since last submit
+ring_local_tail:.quad 0             # our monotonic sq tail
+ring_cq_head:   .quad 0             # &cq.head (we advance)
+ring_cq_tail:   .quad 0             # &cq.tail (kernel advances)
+ring_cq_mask:   .quad 0             # cq ring mask
+local_cq_head:  .quad 0             # our monotonic cq head
+ring_sqes:      .quad 0             # SQE array base
+ring_cqes:      .quad 0             # CQE array base
+ring_tfd:       .quad 0             # timerfd for the periodic idle-reap timer
+ring_timer_buf: .quad 0             # 8-byte read buffer for the timerfd
 
-.align 16
-ev_tmp: .zero 16                    # Scratch struct epoll_event
+# Per-slot asynchronous static-file response state (one in flight per slot).
 .align 64
-epoll_events: .zero (MAX_CONN * 12) # struct epoll_event[] (packed, 12 bytes)
+slot_resp_flags:    .zero (MAX_CONN * 8)
+slot_resp_fd:       .zero (MAX_CONN * 8)
+slot_resp_size:     .zero (MAX_CONN * 8)
+slot_resp_hdr_len:  .zero (MAX_CONN * 8)
+slot_resp_body_len: .zero (MAX_CONN * 8)
+slot_resp_sent:     .zero (MAX_CONN * 8)
+slot_resp_file_off: .zero (MAX_CONN * 8)
+slot_resp_consumed: .zero (MAX_CONN * 8)
+
+.align 64
+slot_statbuf:  .zero (MAX_CONN * 256)
+slot_resp_buf: .zero (MAX_CONN * RESP_BUF_SIZE)
 
 # ==============================================================================
 # STRUCTS
@@ -778,23 +835,20 @@ status_lookup_table:
 # ==============================================================================
 .equ SYS_READ,        0
 .equ SYS_WRITE,       1
+.equ SYS_PREAD64,    17
 .equ SYS_CLOSE,       3
 .equ SYS_FSTAT,       5
 .equ SYS_WRITEV,     20
 .equ SYS_SENDFILE,   40
 .equ SYS_SOCKET,     41
-.equ SYS_ACCEPT,     43
+.equ SYS_SHUTDOWN,   48
 .equ SYS_BIND,       49
+.equ SHUT_RDWR,      2
 .equ SYS_LISTEN,     50
 .equ SYS_SETSOCKOPT, 54
 .equ SYS_FORK,       57
 .equ SYS_EXIT,       60
 .equ SYS_SCHED_SETAFFINITY, 203
-.equ SYS_EPOLL_CREATE1, 291
-.equ SYS_EPOLL_CTL,    233
-.equ SYS_EPOLL_WAIT,   232
-.equ SYS_RECVFROM,      45
-.equ SYS_ACCEPT4,      288
 
 # ==============================================================================
 # CORE SYSCALL MACROS
@@ -887,40 +941,6 @@ status_lookup_table:
 
 .macro SOCKET domain, type, protocol
     SYS3 SYS_SOCKET, \domain, \type, \protocol
-.endm
-
-.macro ACCEPT sockfd, sockaddr_ptr=0, sockaddr_len_ptr=0
-    SYS3 SYS_ACCEPT, \sockfd, \sockaddr_ptr, \sockaddr_len_ptr
-.endm
-
-# ------------------------------------------------------------------------------
-# RECV_NB fd, buf, count
-# Non-blocking recvfrom(fd, buf, count, MSG_DONTWAIT, NULL, NULL).
-# Returns number of bytes, 0 on EOF, or -EAGAIN (-11) when no data is queued.
-# Clobbers: rax, rdi, rsi, rdx, r8, r9, r10, r11, rcx
-# ------------------------------------------------------------------------------
-.macro RECV_NB fd, buf, count
-    mov rdi, \fd
-    mov rsi, \buf
-    mov rdx, \count
-    mov r10d, MSG_DONTWAIT
-    xor r8d, r8d
-    xor r9d, r9d
-    mov rax, SYS_RECVFROM
-    syscall
-.endm
-
-# ------------------------------------------------------------------------------
-# EPOLL_CTL epfd, op, fd, event_ptr
-# Clobbers: rax, rdi, rsi, rdx, r10, r11, rcx
-# ------------------------------------------------------------------------------
-.macro EPOLL_CTL epfd, op, fd, event_ptr
-    mov rdi, \epfd
-    mov rsi, \op
-    mov rdx, \fd
-    mov r10, \event_ptr
-    mov rax, SYS_EPOLL_CTL
-    syscall
 .endm
 
 # ------------------------------------------------------------------------------
@@ -1056,19 +1076,22 @@ http_init:
     jmp worker_event_loop
 
 # ------------------------------------------------------------------------------
-# worker_event_loop: per-worker epoll-driven event loop.
+# worker_event_loop: per-worker io_uring event loop.
 #
-# One connection per request slot. Keep-alive connections stay registered until
-# the peer closes, sends "Connection: close", or idles past
-# KEEPALIVE_TIMEOUT_MS. Requests already pipelined into a slot's buffer are
-# served back-to-back before the socket is read again.
+# Each worker owns its own ring (created after fork) and its own listener bound
+# with SO_REUSEPORT. Accept, recv and a periodic idle-reap timer are all
+# submitted as SQEs; the worker blocks in io_uring_enter until a CQE lands.
+# There is no readiness polling and no epoll.
+#
+# One connection per request slot. Keep-alive connections stay armed until the
+# peer closes, sends "Connection: close", or idles past KEEPALIVE_TIMEOUT_MS.
+# Requests already pipelined into a slot's buffer are served back-to-back.
 #
 # Persistent registers:
 #   r12 = listening socket fd
-#   r13 = epoll fd
 # ------------------------------------------------------------------------------
 worker_event_loop:
-    # Listening socket is non-blocking so the accept drain can stop on EAGAIN.
+    # Listening socket is non-blocking; accept is issued through the ring.
     SOCKET AF_INET, (SOCK_STREAM | SOCK_NONBLOCK), 0
     mov r12, rax
     test rax, rax
@@ -1087,233 +1110,939 @@ worker_event_loop:
     test rax, rax
     js .Lexit_worker
 
-    # Create the epoll instance.
-    xor edi, edi
-    mov rax, SYS_EPOLL_CREATE1
-    syscall
+    # Bring up this worker's io_uring instance (SQ ring, CQ ring, SQE array)
+    # and a periodic timerfd for idle-connection reaping.
+    call ring_setup
     test rax, rax
     js .Lexit_worker
-    mov r13, rax
-    mov [rip + worker_epfd], rax
-
-    # Register the listener under slot id -1.
-    mov dword ptr [rip + ev_tmp], EPOLLIN
-    mov qword ptr [rip + ev_tmp + 4], -1
-    LOAD_ADDR r10, ev_tmp
-    EPOLL_CTL r13, EPOLL_CTL_ADD, r12, r10
+    call ring_timer_init
     test rax, rax
     js .Lexit_worker
 
-.Lepoll_wait:
-    mov rdi, r13
-    LOAD_ADDR rsi, epoll_events
-    mov edx, MAX_CONN
-    mov r10d, KEEPALIVE_TIMEOUT_MS     # 4th syscall arg is r10, not rcx
-    mov rax, SYS_EPOLL_WAIT
-    syscall
-    test rax, rax
-    js .Lepoll_wait                    # EINTR -> retry
-    jz .Lidle_timeout
-    mov [rip + epoll_n], rax
-    mov qword ptr [rip + epoll_i], 0
+    # Prime the loop: one accept and one idle-reap timer read in flight.
+    call ring_arm_accept
+    call ring_arm_timer
 
-.Levent_loop:
-    mov rbx, [rip + epoll_i]
-    cmp rbx, [rip + epoll_n]
-    jae .Lepoll_wait
-
-    # rdi = &epoll_events[i] (packed struct, 12 bytes)
-    lea rax, [rbx + rbx*2]
-    shl rax, 2
-    LOAD_ADDR rdi, epoll_events
-    add rdi, rax
-    mov esi, [rdi]                     # events
-    mov r14, [rdi + 4]                 # data = slot id, or -1 for listener
-    inc qword ptr [rip + epoll_i]
-
-    cmp r14, -1
-    je .Levent_accept
-    mov rdi, r14
-    call handle_client_event
-    jmp .Levent_loop
-
-.Levent_accept:
-    call accept_clients
-    jmp .Levent_loop
-
-.Lidle_timeout:
-    call close_idle_connections
-    jmp .Lepoll_wait
+.Lring_loop:
+    call ring_submit_wait              # publish SQEs, block for at least one CQE
+    call ring_process_cqes             # drain every ready completion
+    jmp .Lring_loop
 
 .Lexit_worker:
     EXIT 1
 
 # ------------------------------------------------------------------------------
-# accept_clients: drain the non-blocking listener and register each connection.
+# ring_setup: io_uring_setup + three mmaps (SQ ring, CQ ring, SQE array).
+# Resolves the head/tail/mask/array/cqes pointers into the ring_* globals.
+# Out: rax = 0 on success, -1 on failure.
+#
+# io_uring_params field offsets (120 bytes):
+#   0 sq_entries  4 cq_entries  ...  40 sq_off.head  44 tail  48 ring_mask
+#   64 sq_off.array  80 cq_off.head  84 tail  88 ring_mask  100 cq_off.cqes
 # ------------------------------------------------------------------------------
-accept_clients:
+ring_setup:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    sub rsp, 128                       # struct io_uring_params
+
+    mov rdi, rsp
+    xor eax, eax
+    mov ecx, 16
+    rep stosq
+
+    mov dword ptr [rsp + 8], RING_SETUP_FLAGS
+    mov edi, RING_ENTRIES
+    mov rsi, rsp
+    mov rax, SYS_IO_URING_SETUP
+    syscall
+    test rax, rax
+    js .Lring_setup_fail
+    mov r12, rax
+    mov [rip + ring_fd], rax
+
+    # ---- mmap SQ ring: sq_off.array + sq_entries * 4 bytes ----
+    mov eax, [rsp + 64]
+    mov ecx, [rsp + 0]
+    shl ecx, 2
+    add eax, ecx
+    mov r13d, eax
+    xor edi, edi
+    mov esi, r13d
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_SHARED_POPULATE
+    mov r8, r12
+    xor r9d, r9d                       # IORING_OFF_SQ_RING
+    mov rax, SYS_MMAP
+    syscall
+    test rax, rax
+    js .Lring_setup_fail
+    mov r13, rax                       # sq base
+
+    # ---- mmap CQ ring: cq_off.cqes + cq_entries * 16 bytes ----
+    mov eax, [rsp + 100]
+    mov ecx, [rsp + 4]
+    shl ecx, 4
+    add eax, ecx
+    mov r14d, eax
+    xor edi, edi
+    mov esi, r14d
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_SHARED_POPULATE
+    mov r8, r12
+    mov r9d, IORING_OFF_CQ_RING
+    mov rax, SYS_MMAP
+    syscall
+    test rax, rax
+    js .Lring_setup_fail
+    mov r14, rax                       # cq base
+
+    # ---- mmap SQE array: sq_entries * 64 bytes ----
+    mov eax, [rsp + 0]
+    shl eax, 6
+    mov r15d, eax
+    xor edi, edi
+    mov esi, r15d
+    mov edx, PROT_READ_WRITE
+    mov r10d, MAP_SHARED_POPULATE
+    mov r8, r12
+    mov r9d, IORING_OFF_SQES
+    mov rax, SYS_MMAP
+    syscall
+    test rax, rax
+    js .Lring_setup_fail
+    mov [rip + ring_sqes], rax
+
+    # ---- Resolve SQ ring pointers ----
+    mov eax, [rsp + 40]
+    lea rax, [r13 + rax]
+    mov [rip + ring_sq_head], rax
+    mov eax, [rsp + 44]
+    lea rax, [r13 + rax]
+    mov [rip + ring_sq_tail], rax
+    mov eax, [rsp + 48]
+    mov eax, [r13 + rax]
+    mov [rip + ring_sq_mask], rax
+    mov eax, [rsp + 64]
+    lea rax, [r13 + rax]
+    mov [rip + ring_sq_array], rax
+
+    # ---- Resolve CQ ring pointers ----
+    mov eax, [rsp + 80]
+    lea rax, [r14 + rax]
+    mov [rip + ring_cq_head], rax
+    mov eax, [rsp + 84]
+    lea rax, [r14 + rax]
+    mov [rip + ring_cq_tail], rax
+    mov eax, [rsp + 88]
+    mov eax, [r14 + rax]
+    mov [rip + ring_cq_mask], rax
+    mov eax, [rsp + 100]
+    lea rax, [r14 + rax]
+    mov [rip + ring_cqes], rax
+
+    add rsp, 128
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    xor eax, eax
+    ret
+
+.Lring_setup_fail:
+    add rsp, 128
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    mov rax, -1
+    ret
+
+# ------------------------------------------------------------------------------
+# ring_get_sqe -> rcx = pointer to a zeroed SQE, indexed into the SQ array.
+# Clobbers: rax, rdx, r8, rcx, xmm0.
+# ------------------------------------------------------------------------------
+ring_get_sqe:
+    mov rax, [rip + ring_local_tail]
+    mov rdx, rax
+    and edx, [rip + ring_sq_mask]      # idx = tail & mask
+    mov rcx, rdx
+    shl rcx, 6                         # idx * sizeof(struct io_uring_sqe)
+    add rcx, [rip + ring_sqes]
+    mov r8, [rip + ring_sq_array]
+    mov [r8 + rdx*4], edx              # sq.array[idx] = idx
+
+    pxor xmm0, xmm0
+    movdqu [rcx], xmm0
+    movdqu [rcx + 16], xmm0
+    movdqu [rcx + 32], xmm0
+    movdqu [rcx + 48], xmm0
+
+    inc qword ptr [rip + ring_local_tail]
+    inc qword ptr [rip + ring_sq_pending]
+    ret
+
+# ------------------------------------------------------------------------------
+# ring_submit_wait: publish the SQ tail and block until at least one CQE.
+# ------------------------------------------------------------------------------
+ring_submit_wait:
+    mov rax, [rip + ring_local_tail]
+    mfence                             # SQE writes visible before tail store
+    mov r8, [rip + ring_sq_tail]
+    mov [r8], eax
+
+    mov rdi, [rip + ring_fd]
+    mov rsi, [rip + ring_sq_pending]
+    mov edx, 1                         # min_complete
+    mov r10d, IORING_ENTER_GETEVENTS
+    xor r8d, r8d
+    xor r9d, r9d
+    mov rax, SYS_IO_URING_ENTER
+    syscall
+    mov qword ptr [rip + ring_sq_pending], 0
+    ret
+
+# ------------------------------------------------------------------------------
+# ring_arm_accept: submit one ACCEPT SQE on this worker's listener.
+# ------------------------------------------------------------------------------
+ring_arm_accept:
+    call ring_get_sqe
+    mov byte ptr [rcx + 0], IORING_OP_ACCEPT
+    LOAD_ADDR rax, worker_lfd
+    mov eax, [rax]
+    mov [rcx + 4], eax                 # sqe.fd = listener
+    mov qword ptr [rcx + 32], RING_OP_ACCEPT
+    ret
+
+# ------------------------------------------------------------------------------
+# ring_arm_recv(slot=edi): submit a RECV SQE for the slot's free buffer space.
+# ------------------------------------------------------------------------------
+ring_arm_recv:
+    push rbx
+    push r12
+    mov r12d, edi
+
+    call ring_get_sqe
+    mov byte ptr [rcx + 0], IORING_OP_RECV
+
+    # sqe.fd = the slot request struct's client fd
+    mov rax, r12
+    shl rax, 6
+    LOAD_ADDR rdx, req_structs
+    mov eax, [rdx + rax + REQ_OFF_CLIENT_FD]
+    mov [rcx + 4], eax
+
+    # sqe.addr = wire buffer + bytes already buffered
+    mov rax, r12
+    shl rax, 11
+    LOAD_ADDR rdx, req_buffers
+    add rdx, rax
+    LOAD_ADDR r8, conn_len
+    movzx r9d, word ptr [r8 + r12*2]
+    add rdx, r9
+    mov [rcx + 16], rdx
+
+    # sqe.len = remaining buffer space
+    mov eax, MAX_REQUEST_SIZE
+    sub eax, r9d
+    mov [rcx + 24], eax
+
+    mov rax, r12
+    shl rax, 8
+    or rax, RING_OP_RECV
+    mov [rcx + 32], rax
+
+    pop r12
+    pop rbx
+    ret
+
+# ------------------------------------------------------------------------------
+# ring_timer_init: create a periodic timerfd for idle-connection reaping.
+# Out: rax = 0 on success, -1 on failure.
+# ------------------------------------------------------------------------------
+ring_timer_init:
+    push rbx
+
+    mov edi, CLOCK_MONOTONIC
+    mov esi, TFD_NONBLOCK
+    mov rax, SYS_TIMERFD_CREATE
+    syscall
+    test rax, rax
+    js .Lti_fail
+    mov rbx, rax
+    mov [rip + ring_tfd], rbx
+
+    # struct itimerspec { it_interval{sec,nsec}, it_value{sec,nsec} }
+    sub rsp, 32
+    mov qword ptr [rsp + 0], (KEEPALIVE_TIMEOUT_MS / 1000)
+    mov qword ptr [rsp + 8], ((KEEPALIVE_TIMEOUT_MS % 1000) * 1000000)
+    mov qword ptr [rsp + 16], (KEEPALIVE_TIMEOUT_MS / 1000)
+    mov qword ptr [rsp + 24], ((KEEPALIVE_TIMEOUT_MS % 1000) * 1000000)
+
+    mov edi, ebx
+    xor esi, esi                       # flags = 0 (relative)
+    mov rdx, rsp                       # new_value
+    xor r10d, r10d                     # old_value = NULL
+    mov rax, SYS_TIMERFD_SETTIME
+    syscall
+    add rsp, 32
+
+    xor eax, eax
+    pop rbx
+    ret
+
+.Lti_fail:
+    mov rax, -1
+    pop rbx
+    ret
+
+# ------------------------------------------------------------------------------
+# ring_arm_timer: arm a READ on the timerfd so its expirations post a CQE.
+# ------------------------------------------------------------------------------
+ring_arm_timer:
+    call ring_get_sqe
+    mov byte ptr [rcx + 0], IORING_OP_READ
+    mov rax, [rip + ring_tfd]
+    mov [rcx + 4], eax                 # sqe.fd = timerfd
+    LOAD_ADDR rax, ring_timer_buf
+    mov [rcx + 16], rax                # sqe.addr = 8-byte expiration buffer
+    mov dword ptr [rcx + 24], 8        # sqe.len
+    mov qword ptr [rcx + 32], RING_OP_TIMER
+    ret
+
+# ------------------------------------------------------------------------------
+# ring_submit_close_file(fd=edi): submit an async close for a file descriptor.
+# The completion is tagged RING_OP_CLOSE and ignored.
+# ------------------------------------------------------------------------------
+ring_submit_close_file:
+    push rbx
+    mov ebx, edi
+    call ring_get_sqe
+    mov byte ptr [rcx + 0], IORING_OP_CLOSE
+    mov [rcx + 4], ebx
+    mov qword ptr [rcx + 32], RING_OP_CLOSE
+    pop rbx
+    ret
+
+# ------------------------------------------------------------------------------
+# async_submit_send(slot=rdi, buf=rsi, len=rdx)
+# Sends on the slot's client socket; MSG_NOSIGNAL avoids killing the worker.
+# ------------------------------------------------------------------------------
+async_submit_send:
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov rax, r12
+    shl rax, 6
+    LOAD_ADDR r15, req_structs
+    mov r15d, [r15 + rax + REQ_OFF_CLIENT_FD]
+
+    call ring_get_sqe
+    mov byte ptr [rcx + 0], IORING_OP_SEND
+    mov [rcx + 4], r15d
+    mov qword ptr [rcx + 8], 0
+    mov [rcx + 16], r13              # sqe.addr = response buffer
+    mov [rcx + 24], r14d             # sqe.len
+    mov dword ptr [rcx + 28], MSG_NOSIGNAL
+    mov rax, r12
+    shl rax, 8
+    or rax, RING_OP_SEND
+    mov [rcx + 32], rax
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ------------------------------------------------------------------------------
+# async_start_response(slot=rdi, req=rsi, wire=rdx, consumed=rcx)
+# Begins the asynchronous static-file response: submits OPENAT and records
+# per-slot response state. Returns with the slot active; the CQ handlers drive
+# fstat, pread64, SEND and CLOSE.
+# ------------------------------------------------------------------------------
+async_start_response:
     push rbx
     push r12
     push r13
     push r14
     push r15
 
-.Lacc_loop:
-    mov rdi, [rip + worker_lfd]
-    xor esi, esi
-    xor edx, edx
-    mov rax, SYS_ACCEPT
+    mov r12, rdi
+    mov r13, rsi
+    mov r14, rdx
+    mov r15, rcx
+
+    LOAD_ADDR rax, slot_resp_consumed
+    mov [rax + r12*8], r15
+
+    xor ebx, ebx
+    mov rax, [r13 + REQ_OFF_FLAGS]
+    test rax, REQ_F_CLOSE
+    jnz .Lasr_no_keep
+    test rax, REQ_F_KEEPALIVE
+    jz .Lasr_no_keep
+    mov ebx, RESP_F_KEEPALIVE
+.Lasr_no_keep:
+    or ebx, RESP_F_ACTIVE
+    LOAD_ADDR rax, slot_resp_flags
+    mov [rax + r12*8], rbx
+    LOAD_ADDR rax, slot_resp_fd
+    mov qword ptr [rax + r12*8], -1
+    LOAD_ADDR rax, slot_resp_size
+    mov qword ptr [rax + r12*8], -1
+    LOAD_ADDR rax, slot_resp_hdr_len
+    mov qword ptr [rax + r12*8], 0
+    LOAD_ADDR rax, slot_resp_body_len
+    mov qword ptr [rax + r12*8], 0
+    LOAD_ADDR rax, slot_resp_sent
+    mov qword ptr [rax + r12*8], 0
+    LOAD_ADDR rax, slot_resp_file_off
+    mov qword ptr [rax + r12*8], 0
+
+    movzx eax, word ptr [r13 + REQ_OFF_URI_OFF]
+    lea rbx, [r14 + rax]
+    movzx ecx, word ptr [r13 + REQ_OFF_URI_LEN]
+    mov byte ptr [rbx + rcx], 0
+
+    # IORING_OP_OPENAT(AT_FDCWD, path, O_RDONLY)
+    call ring_get_sqe
+    mov byte ptr [rcx + 0], IORING_OP_OPENAT
+    mov dword ptr [rcx + 4], AT_FDCWD
+    mov [rcx + 16], rbx
+    mov dword ptr [rcx + 24], 0
+    mov dword ptr [rcx + 28], 0
+    mov rax, r12
+    shl rax, 8
+    or rax, RING_OP_OPEN
+    mov [rcx + 32], rax
+
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    ret
+
+# ------------------------------------------------------------------------------
+# async_maybe_send(slot=rdi): called once OPENAT and fstat have completed.
+# Builds the response header, reads the first body chunk, or sends a 404.
+# ------------------------------------------------------------------------------
+async_maybe_send:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+
+    mov r12, rdi
+    LOAD_ADDR rax, slot_resp_flags
+    mov r13, [rax + r12*8]
+    LOAD_ADDR rax, slot_resp_fd
+    mov r14, [rax + r12*8]
+    LOAD_ADDR rax, slot_resp_size
+    mov r15, [rax + r12*8]
+
+    test r14, r14
+    js .Lams_not_found
+    test r15, r15
+    js .Lams_not_found
+
+    LOAD_ADDR rbp, slot_resp_buf
+    mov rax, r12
+    shl rax, 11
+    add rbp, rax
+    mov rdi, rbp
+    HTTP_WRITE_STATUS_LINE 200, 11
+    HTTP_WRITE_HEADER_KV "Server", "uhttp"
+    test r13, RESP_F_KEEPALIVE
+    jz .Lams_hdr_close
+    HTTP_WRITE_HEADER_KV "Connection", "keep-alive"
+    jmp .Lams_hdr_ct
+.Lams_hdr_close:
+    HTTP_WRITE_HEADER_KV "Connection", "close"
+.Lams_hdr_ct:
+    HTTP_WRITE_HEADER_KV "Content-Type", "text/plain"
+    mov rsi, r15
+    HTTP_WRITE_CONTENT_LENGTH rsi
+    HTTP_WRITE_HEADER_END
+
+    sub rdi, rbp                     # rdi = header length
+    LOAD_ADDR rax, slot_resp_hdr_len
+    mov [rax + r12*8], rdi
+    LOAD_ADDR rax, slot_resp_body_len
+    mov qword ptr [rax + r12*8], 0
+    LOAD_ADDR rax, slot_resp_sent
+    mov qword ptr [rax + r12*8], 0
+    LOAD_ADDR rax, slot_resp_file_off
+    mov qword ptr [rax + r12*8], 0
+
+    test r15, r15
+    jz .Lams_send_header_only
+
+    mov rax, RESP_BUF_SIZE
+    sub rax, rdi
+    cmp rax, r15
+    jbe .Lams_want_ok
+    mov rax, r15
+.Lams_want_ok:
+    mov rbx, rdi                     # preserve header length
+    mov rdi, r14                     # fd
+    lea rsi, [rbp + rbx]             # read body right after the header
+    mov rdx, rax                     # count
+    xor r10d, r10d                   # offset 0
+    mov eax, SYS_PREAD64
     syscall
     test rax, rax
-    js .Lacc_done                      # EAGAIN: backlog drained
-    mov r13, rax                       # client fd
+    jle .Lams_read_fail
+    LOAD_ADDR rdx, slot_resp_body_len
+    mov [rdx + r12*8], rax
+    LOAD_ADDR rdx, slot_resp_sent
+    mov qword ptr [rdx + r12*8], 0
+    mov rdx, rbx
+    add rdx, rax                     # header + body length
+    mov rsi, rbp
+    mov rdi, r12
+    call async_submit_send
+    jmp .Lams_return
+
+.Lams_read_fail:
+    mov rdi, r12
+    call async_abort
+    jmp .Lams_return
+
+.Lams_send_header_only:
+    mov rsi, rbp
+    mov rdx, rdi
+    mov rdi, r12
+    call async_submit_send
+    jmp .Lams_return
+
+.Lams_not_found:
+    test r14, r14
+    js .Lams_nf_noclose
+    mov edi, r14d
+    call ring_submit_close_file
+.Lams_nf_noclose:
+    LOAD_ADDR rbp, slot_resp_buf
+    mov rax, r12
+    shl rax, 11
+    add rbp, rax
+    mov rdi, rbp
+    HTTP_WRITE_STATUS_LINE 404, 11
+    test r13, RESP_F_KEEPALIVE
+    jz .Lams_404_close
+    HTTP_WRITE_HEADER_KV "Connection", "keep-alive"
+    jmp .Lams_404_cl
+.Lams_404_close:
+    HTTP_WRITE_HEADER_KV "Connection", "close"
+.Lams_404_cl:
+    HTTP_WRITE_CONTENT_LENGTH 14
+    HTTP_WRITE_HEADER_END
+    HTTP_WRITE "404 Not Found\n"
+
+    sub rdi, rbp
+    LOAD_ADDR rax, slot_resp_hdr_len
+    mov qword ptr [rax + r12*8], 0
+    LOAD_ADDR rax, slot_resp_body_len
+    mov [rax + r12*8], rdi
+    LOAD_ADDR rax, slot_resp_sent
+    mov qword ptr [rax + r12*8], 0
+    LOAD_ADDR rax, slot_resp_file_off
+    mov qword ptr [rax + r12*8], 0
+    LOAD_ADDR rax, slot_resp_fd
+    mov qword ptr [rax + r12*8], -1
+
+    mov rsi, rbp
+    mov rdx, rdi
+    mov rdi, r12
+    call async_submit_send
+
+.Lams_return:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+# ------------------------------------------------------------------------------
+# async_abort(slot=rdi): tear down a response whose pread or SEND failed.
+# ------------------------------------------------------------------------------
+async_abort:
+    push r12
+    mov r12, rdi
+    LOAD_ADDR rax, slot_resp_fd
+    mov rdi, [rax + r12*8]
+    test rdi, rdi
+    js .Laa_no_file
+    call ring_submit_close_file
+    LOAD_ADDR rax, slot_resp_fd
+    mov qword ptr [rax + r12*8], -1
+.Laa_no_file:
+    LOAD_ADDR rax, slot_resp_flags
+    mov qword ptr [rax + r12*8], 0
+    mov rdi, r12
+    call conn_close
+    pop r12
+    ret
+
+# ------------------------------------------------------------------------------
+# CQE handlers for the async static-file state machine.
+# ------------------------------------------------------------------------------
+async_open_cqe:
+    push r12
+    push r13
+    mov r12, rdi
+    movsxd r13, esi
+    LOAD_ADDR rax, slot_resp_fd
+    mov [rax + r12*8], r13
+    test r13, r13
+    js .Laoc_open_failed
+    mov rax, r12
+    shl rax, 8
+    LOAD_ADDR rsi, slot_statbuf
+    add rsi, rax
+    mov edi, r13d
+    mov eax, SYS_FSTAT
+    syscall
+    test eax, eax
+    js .Laoc_open_failed
+    mov rax, r12
+    shl rax, 8
+    LOAD_ADDR rdx, slot_statbuf
+    mov r13, [rdx + rax + 48]        # struct stat.st_size
+    jmp .Laoc_store_size
+.Laoc_open_failed:
+    mov r13, -1
+.Laoc_store_size:
+    LOAD_ADDR rax, slot_resp_size
+    mov [rax + r12*8], r13
+    mov rdi, r12
+    call async_maybe_send
+    pop r13
+    pop r12
+    ret
+
+async_send_cqe:
+    push rbp
+    push rbx
+    push r12
+    push r13
+    push r14
+    push r15
+    mov r12, rdi
+    movsxd r13, esi
+    test r13, r13
+    jz .Lasc_abort
+    js .Lasc_send_err
+
+    LOAD_ADDR rax, slot_resp_sent
+    mov r14, [rax + r12*8]
+    add r14, r13
+    mov [rax + r12*8], r14
+    LOAD_ADDR rax, slot_resp_hdr_len
+    mov rbx, [rax + r12*8]
+    LOAD_ADDR rax, slot_resp_body_len
+    add rbx, [rax + r12*8]
+    cmp r14, rbx
+    jb .Lasc_resend
+
+    LOAD_ADDR rax, slot_resp_file_off
+    mov r15, [rax + r12*8]
+    LOAD_ADDR rax, slot_resp_body_len
+    add r15, [rax + r12*8]
+    LOAD_ADDR rax, slot_resp_file_off
+    mov [rax + r12*8], r15
+    LOAD_ADDR rax, slot_resp_fd
+    mov rbx, [rax + r12*8]
+    test rbx, rbx
+    js .Lasc_finish
+    LOAD_ADDR rax, slot_resp_size
+    mov rdx, [rax + r12*8]
+    cmp r15, rdx
+    jae .Lasc_file_done
+
+    mov rax, rdx
+    sub rax, r15
+    cmp rax, RESP_BUF_SIZE
+    jbe .Lasc_next_read_len
+    mov eax, RESP_BUF_SIZE
+.Lasc_next_read_len:
+    LOAD_ADDR rcx, slot_resp_hdr_len
+    mov qword ptr [rcx + r12*8], 0
+    LOAD_ADDR rcx, slot_resp_body_len
+    mov qword ptr [rcx + r12*8], 0
+    LOAD_ADDR rcx, slot_resp_sent
+    mov qword ptr [rcx + r12*8], 0
+    mov rdi, rbx                     # fd
+    LOAD_ADDR rsi, slot_resp_buf
+    mov r8, r12
+    shl r8, 11
+    add rsi, r8
+    mov rdx, rax                     # count
+    mov r10, r15                     # file offset
+    mov eax, SYS_PREAD64
+    syscall
+    test rax, rax
+    jle .Lasc_abort
+    LOAD_ADDR rcx, slot_resp_body_len
+    mov [rcx + r12*8], rax
+    LOAD_ADDR rsi, slot_resp_buf
+    mov rcx, r12
+    shl rcx, 11
+    add rsi, rcx
+    mov rdx, rax                     # length
+    mov rdi, r12
+    call async_submit_send
+    jmp .Lasc_done
+
+.Lasc_file_done:
+    mov edi, ebx
+    call ring_submit_close_file
+    LOAD_ADDR rax, slot_resp_fd
+    mov qword ptr [rax + r12*8], -1
+    jmp .Lasc_finish
+
+.Lasc_send_err:
+    cmp r13d, -11                    # -EAGAIN: retry the same chunk
+    jne .Lasc_abort
+    LOAD_ADDR rax, slot_resp_sent
+    mov r14, [rax + r12*8]
+    LOAD_ADDR rax, slot_resp_hdr_len
+    mov rbx, [rax + r12*8]
+    LOAD_ADDR rax, slot_resp_body_len
+    add rbx, [rax + r12*8]
+    jmp .Lasc_resend
+.Lasc_resend:
+    mov rdx, rbx
+    sub rdx, r14
+    LOAD_ADDR rsi, slot_resp_buf
+    mov rax, r12
+    shl rax, 11
+    add rsi, rax
+    add rsi, r14
+    mov rdi, r12
+    call async_submit_send
+    jmp .Lasc_done
+
+.Lasc_finish:
+    LOAD_ADDR rax, slot_resp_flags
+    mov rdx, [rax + r12*8]
+    test rdx, RESP_F_KEEPALIVE
+    jz .Lasc_close_socket
+    mov qword ptr [rax + r12*8], 0
+
+    # Compact the consumed request out of the slot buffer and continue.
+    LOAD_ADDR rax, slot_resp_consumed
+    mov rdx, [rax + r12*8]
+    LOAD_ADDR rax, conn_len
+    movzx r15d, word ptr [rax + r12*2]
+    sub r15d, edx
+    mov rax, r12
+    shl rax, 11
+    LOAD_ADDR rdi, req_buffers
+    add rdi, rax
+    lea rsi, [rdi + rdx]
+    mov ecx, r15d
+    rep movsb
+    LOAD_ADDR rax, conn_len
+    mov word ptr [rax + r12*2], r15w
+
+    mov rdi, r12
+    call process_pipeline
+    cmp eax, 1
+    jne .Lasc_done
+    mov rdi, r12
+    call ring_arm_recv
+    jmp .Lasc_done
+
+.Lasc_close_socket:
+    mov qword ptr [rax + r12*8], 0
+    mov rdi, r12
+    call conn_close
+    jmp .Lasc_done
+
+.Lasc_abort:
+    mov rdi, r12
+    call async_abort
+.Lasc_done:
+    pop r15
+    pop r14
+    pop r13
+    pop r12
+    pop rbx
+    pop rbp
+    ret
+
+# ------------------------------------------------------------------------------
+# ring_new_conn(fd=edi): claim a slot, configure the socket and arm RECV.
+# ------------------------------------------------------------------------------
+ring_new_conn:
+    push rbx
+    push r12
+    push r13
+    mov r13d, edi
 
     call claim_slot
     cmp rax, -1
-    je .Lacc_busy
-    mov r14, rax                       # slot id
+    je .Lrnc_busy
+    mov r12, rax
 
-    mov rax, r14
-    call get_slot_ptrs                 # rax = req struct, rdx = wire buffer
-    mov dword ptr [rax + REQ_OFF_CLIENT_FD], r13d
+    mov rax, r12
+    shl rax, 6
+    LOAD_ADDR rdx, req_structs
+    add rdx, rax
+    mov [rdx + REQ_OFF_CLIENT_FD], r13d
 
-    LOAD_ADDR rcx, conn_len
-    mov word ptr [rcx + r14*2], 0
+    LOAD_ADDR rax, conn_len
+    mov word ptr [rax + r12*2], 0
+    LOAD_ADDR rax, slot_resp_flags
+    mov qword ptr [rax + r12*8], 0
+    LOAD_ADDR rax, slot_resp_fd
+    mov qword ptr [rax + r12*8], -1
 
     SETSOCKOPT_SNDTIMEO r13
     SETSOCKOPT_NODELAY r13
 
-    mov dword ptr [rip + ev_tmp], (EPOLLIN | EPOLLRDHUP)
-    mov qword ptr [rip + ev_tmp + 4], r14
-    LOAD_ADDR r10, ev_tmp
-    EPOLL_CTL [rip + worker_epfd], EPOLL_CTL_ADD, r13, r10
-    test rax, rax
-    jns .Lacc_loop
+    mov rdi, r12
+    call ring_arm_recv
+    pop r13
+    pop r12
+    pop rbx
+    ret
 
-    # Registration failed: drop this connection and keep draining.
-    mov rdi, r14
-    call conn_close
-    jmp .Lacc_loop
-
-.Lacc_busy:
+.Lrnc_busy:
     CLOSE r13
-    jmp .Lacc_loop
-
-.Lacc_done:
-    pop r15
-    pop r14
     pop r13
     pop r12
     pop rbx
     ret
 
 # ------------------------------------------------------------------------------
-# handle_client_event(slot=rdi, events=esi)
+# ring_process_cqes: drain the completion queue and dispatch by opcode.
+# After a RECV that keeps the connection alive the slot is re-armed; a full
+# buffer with no complete request is closed, mirroring the old read loop.
 # ------------------------------------------------------------------------------
-handle_client_event:
+ring_process_cqes:
     push rbx
     push r12
     push r13
     push r14
     push r15
 
-    mov r12, rdi                       # slot
-    mov r13d, esi                      # events
+    mov r15, [rip + local_cq_head]
 
-    test r13d, EPOLLERR
-    jnz .Lhc_close
+.Lcq_reload:
+    mov rax, [rip + ring_cq_tail]
+    mov r14d, [rax]                    # cq.tail, published by the kernel
 
-    test r13d, EPOLLIN
-    jz .Lhc_after_read
-    mov rdi, r12
-    call conn_read                     # eax: 1 = keep, 0 = closed
-    test eax, eax
-    jz .Lhc_done
+.Lcq_loop:
+    cmp r15, r14
+    jae .Lcq_publish
 
-.Lhc_after_read:
-    test r13d, (EPOLLHUP | EPOLLRDHUP)
-    jnz .Lhc_close
-    jmp .Lhc_done
+    # rbx = &cqes[head & cq_mask]
+    mov rbx, r15
+    and ebx, [rip + ring_cq_mask]
+    shl rbx, 4
+    add rbx, [rip + ring_cqes]
+    mov r12, [rbx]                     # user_data = op | (slot << 8)
+    mov r13d, [rbx + 8]                # res
+    inc r15
 
-.Lhc_close:
-    mov rdi, r12
-    call conn_close
-
-.Lhc_done:
-    pop r15
-    pop r14
-    pop r13
-    pop r12
-    pop rbx
-    ret
-
-# ------------------------------------------------------------------------------
-# conn_read(slot=rdi) -> eax (1 keep, 0 closed)
-# Drains readable bytes into the slot buffer and serves every complete request.
-# ------------------------------------------------------------------------------
-conn_read:
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-
-    mov r12, rdi                       # slot
     mov rax, r12
-    call get_slot_ptrs                 # rax = req, rdx = buf
-    mov rbx, rax
-    mov r15, rdx
-    mov r13d, [rbx + REQ_OFF_CLIENT_FD]
+    and eax, 0xff
+    cmp eax, RING_OP_ACCEPT
+    je .Lcq_accept
+    cmp eax, RING_OP_RECV
+    je .Lcq_recv
+    cmp eax, RING_OP_OPEN
+    je .Lcq_open
+    cmp eax, RING_OP_SEND
+    je .Lcq_send
+    cmp eax, RING_OP_TIMER
+    je .Lcq_timer
+    # RING_OP_CLOSE and unknown tags have no work to do.
+    jmp .Lcq_loop
+
+.Lcq_timer:
+    call close_idle_connections
+    call ring_arm_timer
+    jmp .Lcq_loop
+
+.Lcq_open:
+    mov rdi, r12
+    shr rdi, 8
+    mov esi, r13d
+    call async_open_cqe
+    jmp .Lcq_loop
+
+.Lcq_send:
+    mov rdi, r12
+    shr rdi, 8
+    mov esi, r13d
+    call async_send_cqe
+    jmp .Lcq_loop
+
+.Lcq_accept:
+    test r13d, r13d
+    js .Lcq_accept_rearm
+    mov edi, r13d
+    call ring_new_conn
+.Lcq_accept_rearm:
+    call ring_arm_accept
+    jmp .Lcq_loop
+
+.Lcq_recv:
+    mov rdi, r12
+    shr rdi, 8                         # slot
+    test r13d, r13d
+    jle .Lcq_recv_close
 
     LOAD_ADDR rax, conn_len
-    movzx r14d, word ptr [rax + r12*2]
-
-.Lcr_loop:
-    mov ecx, MAX_REQUEST_SIZE
-    sub ecx, r14d
-    jle .Lcr_close                     # buffer full with no complete request
-
-    mov rdi, r13
-    lea rsi, [r15 + r14]
-    mov edx, ecx
-    RECV_NB rdi, rsi, rdx
-    test rax, rax
-    jg .Lcr_got
-    jz .Lcr_eof
-    cmp eax, EAGAIN_NEG
-    je .Lcr_again
-    jmp .Lcr_close
-
-.Lcr_got:
-    add r14d, eax
-    LOAD_ADDR rcx, conn_len
-    mov word ptr [rcx + r12*2], r14w
-
-    mov rdi, r12
-    call process_pipeline
+    add word ptr [rax + rdi*2], r13w   # buffered += bytes
+    call process_pipeline              # eax = 1 keep, 2 async, 0 closed
     test eax, eax
-    jz .Lcr_closed
+    jz .Lcq_loop
+    cmp eax, 2
+    je .Lcq_loop                       # response owns the slot until SEND completes
 
-    LOAD_ADDR rcx, conn_len
-    movzx r14d, word ptr [rcx + r12*2]
-    jmp .Lcr_loop
-
-.Lcr_eof:
-    # Peer half-closed: answer anything already buffered, then close.
+    # Re-arm unless the buffer is full with no complete request (overflow).
     mov rdi, r12
-    call process_pipeline
-    jmp .Lcr_close
+    shr rdi, 8
+    LOAD_ADDR rax, conn_len
+    movzx eax, word ptr [rax + rdi*2]
+    cmp eax, MAX_REQUEST_SIZE
+    jae .Lcq_recv_close
+    call ring_arm_recv
+    jmp .Lcq_loop
 
-.Lcr_again:
-    mov eax, 1
-    jmp .Lcr_ret
-
-.Lcr_close:
-    mov rdi, r12
+.Lcq_recv_close:
     call conn_close
-.Lcr_closed:
-    xor eax, eax
-.Lcr_ret:
+    jmp .Lcq_loop
+
+.Lcq_publish:
+    mov rax, [rip + ring_cq_head]
+    mov [rax], r15d
+    mov [rip + local_cq_head], r15
+    # Re-check for completions that arrived while draining.
+    mov rax, [rip + ring_cq_tail]
+    mov eax, [rax]
+    cmp r15d, eax
+    jb .Lcq_reload
+
     pop r15
     pop r14
     pop r13
@@ -1395,12 +2124,14 @@ process_pipeline:
     jmp .Lpp_advance
 
 .Lpp_default:
-    mov rdi, rbx
-    mov rsi, r15
-    mov edx, r13d
-    call serve_file_request            # eax = 1 keep, 0 close
-    test eax, eax
-    jz .Lpp_close_after
+    mov rdi, r12
+    mov rsi, rbx
+    mov rdx, r15
+    mov rcx, [rsp]
+    call async_start_response
+    mov eax, 2
+    add rsp, 16
+    jmp .Lpp_ret
 
 .Lpp_advance:
     mov rdx, [rsp]                     # consumed
@@ -1445,7 +2176,7 @@ process_pipeline:
     ret
 
 # ------------------------------------------------------------------------------
-# conn_close(slot=rdi): deregister, close fd, release the slot.
+# conn_close(slot=rdi): close the client fd and release the slot.
 # ------------------------------------------------------------------------------
 conn_close:
     push rbx
@@ -1461,15 +2192,6 @@ conn_close:
     test edi, edi
     jle .Lcc_release
 
-    mov rsi, [rip + worker_epfd]
-    mov rdx, rdi
-    mov rdi, rsi
-    mov rsi, EPOLL_CTL_DEL
-    xor r10d, r10d
-    mov rax, SYS_EPOLL_CTL
-    syscall
-
-    mov edi, [rbx + REQ_OFF_CLIENT_FD]
     CLOSE rdi
     mov dword ptr [rbx + REQ_OFF_CLIENT_FD], -1
 
@@ -1483,8 +2205,15 @@ conn_close:
     ret
 
 # ------------------------------------------------------------------------------
-# close_idle_connections: drop keep-alive sockets that have no buffered bytes.
-# Called when epoll_wait times out so idle connections cannot pin a worker.
+# close_idle_connections: retire keep-alive sockets that have no buffered bytes.
+# Called when the ring's idle timer fires so idle connections cannot pin a
+# worker's slots.
+#
+# A connection always has a RECV SQE in flight, and that in-flight request holds
+# a kernel reference to the socket: close() alone would not send FIN while the
+# recv is pending. shutdown(SHUT_RDWR) makes the pending recv complete with 0,
+# and the recv completion path then performs the real close. No op is cancelled
+# and no fd is yanked out from under the ring.
 # ------------------------------------------------------------------------------
 close_idle_connections:
     push rbx
@@ -1499,11 +2228,24 @@ close_idle_connections:
     jae .Lci_done
     bt qword ptr [rip + active_mask], r14
     jnc .Lci_next
+    LOAD_ADDR rax, slot_resp_flags
+    test qword ptr [rax + r14*8], RESP_F_ACTIVE
+    jnz .Lci_next
     LOAD_ADDR rax, conn_len
     cmp word ptr [rax + r14*2], 0
     jne .Lci_next
-    mov rdi, r14
-    call conn_close
+
+    mov rax, r14
+    shl rax, 6
+    LOAD_ADDR rbx, req_structs
+    add rbx, rax
+    mov edi, [rbx + REQ_OFF_CLIENT_FD]
+    test edi, edi
+    jle .Lci_next
+    mov esi, SHUT_RDWR
+    mov rax, SYS_SHUTDOWN
+    syscall
+
 .Lci_next:
     inc r14d
     jmp .Lci_loop
