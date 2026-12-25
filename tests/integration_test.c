@@ -396,6 +396,67 @@ static void test_pipelining(int port)
     close(fd);
 }
 
+static void test_pipeline_partial_tail(int port)
+{
+    int fd = connect_to(port, 1500);
+    check(fd >= 0, "partial-tail pipelining connection opened");
+    if (fd < 0)
+        return;
+    reader_t rd;
+    reader_init(&rd, fd);
+    const char *first = "GET /etc/hostname HTTP/1.1\r\nHost: x\r\n\r\n";
+    const char *partial = "GET /etc/host";
+    check(send_all(fd, first, strlen(first)) &&
+              send_all(fd, partial, strlen(partial)),
+          "complete request plus partial pipelined request sent");
+    char r1[BUF_CAP];
+    ssize_t n1 = reader_next(&rd, r1, sizeof(r1));
+    check(status_is(r1, n1, "HTTP/1.1 200 OK"),
+          "first response not held for partial next request");
+
+    const char *rest =
+        "name HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+    check(send_all(fd, rest, strlen(rest)), "partial pipelined request finished");
+    char r2[BUF_CAP];
+    ssize_t n2 = reader_next(&rd, r2, sizeof(r2));
+    check(status_is(r2, n2, "HTTP/1.1 200 OK"),
+          "finished pipelined request served");
+    close(fd);
+}
+
+static void test_pipeline_batch(int port)
+{
+    int fd = connect_to(port, 3000);
+    check(fd >= 0, "pipeline batch connection opened");
+    if (fd < 0)
+        return;
+    reader_t rd;
+    reader_init(&rd, fd);
+    char req[8192];
+    size_t used = 0;
+    const int count = 20;
+    for (int i = 0; i < count; i++) {
+        const char *part =
+            (i + 1 == count)
+                ? "GET /etc/hostname HTTP/1.1\r\nHost: x\r\n"
+                  "Connection: close\r\n\r\n"
+                : "GET /etc/hostname HTTP/1.1\r\nHost: x\r\n\r\n";
+        size_t plen = strlen(part);
+        memcpy(req + used, part, plen);
+        used += plen;
+    }
+    check(send_all(fd, req, used), "20 pipelined requests sent");
+    int ok = 0;
+    for (int i = 0; i < count; i++) {
+        char resp[BUF_CAP];
+        ssize_t n = reader_next(&rd, resp, sizeof(resp));
+        if (status_is(resp, n, "HTTP/1.1 200 OK"))
+            ok++;
+    }
+    check(ok == count, "20 pipelined requests served (%d/%d)", ok, count);
+    close(fd);
+}
+
 static void test_split_request(int port)
 {
     int fd = connect_to(port, 3000);
@@ -542,6 +603,8 @@ int main(int argc, char **argv)
     test_concurrent(port);
     test_keepalive(port);
     test_pipelining(port);
+    test_pipeline_partial_tail(port);
+    test_pipeline_batch(port);
     test_split_request(port);
     test_idle_does_not_block(port);
     test_large_file(port);

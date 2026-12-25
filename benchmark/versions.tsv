@@ -1,0 +1,6 @@
+# Historical uhttp releases measured by versions.sh.
+# The current version is appended automatically from VERSION and HEAD.
+# version	commit
+0.1.0	031a22f
+0.2.0	6d5467d
+0.3.0	5e8ce38

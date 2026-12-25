@@ -1,9 +1,12 @@
 # Benchmarking µHTTP
 
-Two benchmark tracks share one C load generator and one CSV format:
+Three benchmark tracks share one C load generator and one CSV format:
 
 - **Version over version** (`run.sh`) - the same engine at different commits and
   minor versions, so the deltas are meaningful.
+- **Release over release** (`versions.sh`) - every released commit rebuilt and
+  driven through all four comparison workloads with the same client, so a
+  change in loadgen behaviour cannot make an old version look better.
 - **Cross-engine** (`compare.sh`) - µHTTP against Mongoose 7.24 and GNU
   libmicrohttpd 1.0.1 on the same host, with one event loop / one worker each.
 
@@ -40,10 +43,11 @@ batches are reported separately and never mixed into the version table.
 <!-- BENCHMARK_HISTORY_START -->
 ### Results by commit
 
-<p align="center"><img src="charts/0.3.0/versions-all.svg" alt="µHTTP throughput and p99 latency by commit" width="880"></p>
+<p align="center"><img src="charts/0.4.0/versions-all.svg" alt="µHTTP throughput and p99 latency by commit" width="880"></p>
 
 | Commit | Version | Throughput | Δ | p50 | p95 | p99 | RSS peak | Errors | Runs | Date |
 |:-------|:--------|-----------:|--:|----:|----:|----:|--------:|-------:|-----:|:-----|
+| `ff4b922*` | v0.4.0 | 139,832 req/s | -2.3% | 0.20 ms | 0.49 ms | 0.75 ms | 440 kB | 0 | 7 | 2026-12-25 |
 | `*` | v0.3.0 | 143,166 req/s | +50.5% | 0.19 ms | 0.48 ms | 0.66 ms | 424 kB | 0 | 3 | 2026-12-25 |
 | `6d5467d` | v0.2.0 | 95,105 req/s | +33.3% | 0.33 ms | 0.71 ms | 0.97 ms | 176 kB | 0 | 3 | 2026-12-20 |
 | `031a22f` | v0.1.0 | 71,349 req/s | - | 0.42 ms | 0.68 ms | 1.54 ms | 176 kB | 0 | 3 | 2026-12-15 |
@@ -52,40 +56,68 @@ batches are reported separately and never mixed into the version table.
 <!-- BENCHMARK_HISTORY_END -->
 
 
+<!-- VERSIONCOMPARE_FULL_START -->
+### Version over version
+
+<p align="center"><img src="charts/0.4.0/versions-compare.svg" alt="µHTTP throughput and p99 by release" width="960"></p>
+
+Batch `versions-20261225T185454Z` · 2 vCPU · QEMU Virtual CPU version 2.5+ · 1024 B static file · medians of the repeats.
+
+| Version | Case | req/s | p50 | p90 | p95 | p99 | p99.9 | CPU s | RSS peak | Bin | Errors |
+|:--------|:-----|------:|----:|----:|----:|----:|------:|------:|--------:|----:|-------:|
+| v0.1.0 | keep-alive 32 conns, pipeline 16 | 13,826 | 0.50 | 43.96 | 44.04 | 47.92 | 48.13 | 0.26 | 92 kB | 6.2 kB | 0 |
+| v0.1.0 | close 32 connections | 36,245 | 0.41 | 0.69 | 0.80 | 1.42 | 2.17 | 3.63 | 92 kB | 6.2 kB | 0 |
+| v0.2.0 | keep-alive 1 connection | 29,259 | 0.02 | 0.03 | 0.04 | 0.05 | 0.90 | 2.49 | 28 kB | 6.3 kB | 0 |
+| v0.2.0 | keep-alive 32 connections | 94,595 | 0.30 | 0.39 | 0.58 | 1.23 | 1.66 | 4.74 | 92 kB | 6.3 kB | 0 |
+| v0.2.0 | keep-alive 32 conns, pipeline 16 | 111,571 | 4.35 | 4.87 | 6.10 | 8.93 | 10.32 | 5.00 | 92 kB | 6.3 kB | 0 |
+| v0.2.0 | close 32 connections | 36,974 | 0.41 | 0.68 | 0.80 | 1.40 | 2.01 | 3.68 | 92 kB | 6.3 kB | 0 |
+| v0.3.0 | keep-alive 1 connection | 31,732 | 0.02 | 0.03 | 0.03 | 0.04 | 0.81 | 2.31 | 80 kB | 8.8 kB | 0 |
+| v0.3.0 | keep-alive 32 connections | 183,542 | 0.16 | 0.18 | 0.20 | 0.75 | 1.39 | 4.72 | 208 kB | 8.8 kB | 0 |
+| v0.3.0 | keep-alive 32 conns, pipeline 16 | 163,536 | 1.67 | 2.96 | 3.13 | 3.70 | 5.15 | 4.96 | 212 kB | 8.8 kB | 0 |
+| v0.3.0 | close 32 connections | 37,084 | 0.43 | 0.61 | 0.72 | 1.40 | 2.02 | 3.03 | 208 kB | 8.8 kB | 0 |
+| v0.4.0 | keep-alive 1 connection | 32,073 | 0.02 | 0.03 | 0.03 | 0.04 | 0.66 | 2.31 | 80 kB | 9.4 kB | 0 |
+| v0.4.0 | keep-alive 32 connections | 184,283 | 0.16 | 0.18 | 0.21 | 0.67 | 1.31 | 4.76 | 212 kB | 9.4 kB | 0 |
+| v0.4.0 | keep-alive 32 conns, pipeline 16 | 319,701 | 1.31 | 1.59 | 1.83 | 2.39 | 2.97 | 4.94 | 216 kB | 9.4 kB | 0 |
+| v0.4.0 | close 32 connections | 37,492 | 0.43 | 0.60 | 0.70 | 1.35 | 2.01 | 3.06 | 212 kB | 9.4 kB | 0 |
+
+<sub>Every release is rebuilt from its own commit and driven by the same C load generator on the same host, one worker, server pinned to CPU 0 and client to CPU 1. The standard 4-worker p1 numbers used for the minor-version table are recorded separately by run.sh.</sub>
+<!-- VERSIONCOMPARE_FULL_END -->
+
+
 <!-- COMPARISON_START -->
 ### Cross-engine comparison
 
-<p align="center"><img src="charts/0.3.0/compare-all.svg" alt="µHTTP vs Mongoose vs libmicrohttpd throughput and p99" width="960"></p>
+<p align="center"><img src="charts/0.4.0/compare-all.svg" alt="µHTTP vs Mongoose vs libmicrohttpd throughput and p99" width="960"></p>
 
-Batch `20261225T162257Z` · 2 vCPU · QEMU Virtual CPU version 2.5+ · 1024 B static file · medians of the repeats.
+Batch `20261225T181220Z` · 2 vCPU · QEMU Virtual CPU version 2.5+ · 1024 B static file · medians of the repeats.
 
 | Engine | Case | req/s | p50 | p90 | p95 | p99 | p99.9 | CPU s | RSS peak | Bin | Lib | Errors |
 |:-------|:-----|------:|----:|----:|----:|----:|------:|------:|--------:|----:|----:|-------:|
-| µHTTP | 1 worker, keep-alive, 1 conn, p1 | 35,020 | 0.02 | 0.03 | 0.03 | 0.04 | 0.48 | 2.35 | 80 kB | 8.8 kB | - | 0 |
-| µHTTP | 4 workers, keep-alive, 32 conns, p1 | 131,844 | 0.22 | 0.43 | 0.51 | 0.72 | 1.50 | 4.75 | 424 kB | 8.8 kB | - | 0 |
-| µHTTP | 1 worker, keep-alive, 32 conns, p1 | 192,806 | 0.15 | 0.17 | 0.18 | 0.57 | 1.25 | 4.78 | 208 kB | 8.8 kB | - | 0 |
-| µHTTP | 1 worker, keep-alive, 32 conns, p16 | 172,445 | 1.59 | 2.81 | 2.97 | 3.29 | 4.68 | 4.97 | 212 kB | 8.8 kB | - | 0 |
-| µHTTP | 1 worker, close, 32 conns, p1 | 38,827 | 0.42 | 0.57 | 0.64 | 1.12 | 1.78 | 3.05 | 208 kB | 8.8 kB | - | 0 |
-| Mongoose | 1 event loop, keep-alive, 1 conn, p1 | 29,116 | 0.03 | 0.03 | 0.04 | 0.04 | 0.50 | 2.86 | 1.8 MB | 180.6 kB | - | 0 |
-| Mongoose | 1 event loop, keep-alive, 32 conns, p1 | 97,881 | 0.31 | 0.34 | 0.41 | 0.82 | 1.35 | 4.85 | 2.7 MB | 180.6 kB | - | 0 |
-| Mongoose | 1 event loop, keep-alive, 32 conns, p16 | 88,031 | 3.11 | 5.40 | 5.70 | 6.20 | 6.86 | 4.99 | 2.8 MB | 180.6 kB | - | 0 |
-| Mongoose | 1 event loop, close, 32 conns, p1 | 24,866 | 1.23 | 1.36 | 1.51 | 1.94 | 2.53 | 4.90 | 2.9 MB | 180.6 kB | - | 0 |
-| libmicrohttpd | internal thread, keep-alive, 1 conn, p1 | 28,718 | 0.03 | 0.03 | 0.04 | 0.05 | 0.57 | 3.07 | 4.3 MB | 16.2 kB | 229.9 kB | 0 |
-| libmicrohttpd | internal thread, keep-alive, 32 conns, p1 | 71,240 | 0.42 | 0.50 | 0.54 | 1.08 | 1.53 | 4.86 | 5.3 MB | 16.2 kB | 229.9 kB | 0 |
-| libmicrohttpd | internal thread, keep-alive, 32 conns, p16 | 72,675 | 3.80 | 6.63 | 7.03 | 7.61 | 8.45 | 4.98 | 5.4 MB | 16.2 kB | 229.9 kB | 0 |
-| libmicrohttpd | internal thread, close, 32 conns, p1 | 40,909 | 0.42 | 0.59 | 0.68 | 1.20 | 1.88 | 4.42 | 5.2 MB | 16.2 kB | 229.9 kB | 0 |
+| µHTTP | 1 worker, keep-alive, 1 conn, p1 | 33,759 | 0.02 | 0.03 | 0.03 | 0.04 | 0.52 | 2.33 | 80 kB | 9.4 kB | - | 0 |
+| µHTTP | 4 workers, keep-alive, 32 conns, p1 | 136,638 | 0.20 | 0.41 | 0.50 | 0.68 | 1.25 | 4.82 | 436 kB | 9.4 kB | - | 0 |
+| µHTTP | 1 worker, keep-alive, 32 conns, p1 | 181,939 | 0.16 | 0.19 | 0.21 | 0.67 | 1.37 | 4.76 | 212 kB | 9.4 kB | - | 0 |
+| µHTTP | 1 worker, keep-alive, 32 conns, p16 | 325,434 | 1.30 | 1.57 | 1.74 | 2.26 | 2.92 | 4.95 | 216 kB | 9.4 kB | - | 0 |
+| µHTTP | 1 worker, close, 32 conns, p1 | 38,728 | 0.42 | 0.57 | 0.64 | 1.12 | 1.89 | 3.12 | 212 kB | 9.4 kB | - | 0 |
+| Mongoose | 1 event loop, keep-alive, 1 conn, p1 | 28,098 | 0.03 | 0.03 | 0.04 | 0.05 | 0.53 | 2.85 | 1.8 MB | 180.6 kB | - | 0 |
+| Mongoose | 1 event loop, keep-alive, 32 conns, p1 | 93,259 | 0.32 | 0.36 | 0.43 | 0.88 | 1.51 | 4.82 | 2.8 MB | 180.6 kB | - | 0 |
+| Mongoose | 1 event loop, keep-alive, 32 conns, p16 | 88,105 | 3.11 | 5.40 | 5.71 | 6.16 | 7.01 | 5.00 | 2.8 MB | 180.6 kB | - | 0 |
+| Mongoose | 1 event loop, close, 32 conns, p1 | 24,554 | 1.24 | 1.39 | 1.54 | 2.02 | 2.52 | 4.90 | 2.8 MB | 180.6 kB | - | 0 |
+| libmicrohttpd | internal thread, keep-alive, 1 conn, p1 | 28,566 | 0.03 | 0.03 | 0.04 | 0.05 | 0.60 | 3.05 | 4.3 MB | 16.2 kB | 229.9 kB | 0 |
+| libmicrohttpd | internal thread, keep-alive, 32 conns, p1 | 73,448 | 0.41 | 0.48 | 0.51 | 1.07 | 1.51 | 4.86 | 5.3 MB | 16.2 kB | 229.9 kB | 0 |
+| libmicrohttpd | internal thread, keep-alive, 32 conns, p16 | 71,838 | 3.83 | 6.70 | 7.05 | 7.64 | 8.86 | 4.99 | 5.5 MB | 16.2 kB | 229.9 kB | 0 |
+| libmicrohttpd | internal thread, close, 32 conns, p1 | 40,236 | 0.42 | 0.61 | 0.69 | 1.25 | 1.87 | 4.37 | 5.3 MB | 16.2 kB | 229.9 kB | 0 |
 
 <sub>Server CPU seconds during the measured window (can exceed the wall-clock duration with multiple workers). RSS is the summed resident set of the server process group from /proc. Bin/Lib are file sizes; libc is not counted. `-` means the engine is statically linked or the field was not recorded. req/s: higher is better; p50..p99.9, CPU, RSS and size: lower is better.</sub>
 
 #### Footprint
 
-<p align="center"><img src="charts/0.3.0/footprint.svg" alt="µHTTP vs Mongoose vs libmicrohttpd footprint" width="960"></p>
+<p align="center"><img src="charts/0.4.0/footprint.svg" alt="µHTTP vs Mongoose vs libmicrohttpd footprint" width="960"></p>
 
 | Engine | Version | Binary | Shared lib | RSS idle | RSS peak |
 |:-------|:--------|-------:|-----------:|---------:|---------:|
-| µHTTP | 0.3.0 | 8.8 kB | - | 68 kB | 80 kB |
-| Mongoose | 7.24 | 180.6 kB | - | 1.7 MB | 1.8 MB |
-| libmicrohttpd | 1.0.1 | 16.2 kB | 229.9 kB | 4.2 MB | 4.3 MB |
+| µHTTP | 0.4.0 | 9.4 kB | - | 72 kB | 80 kB |
+| Mongoose | 7.24 | 180.6 kB | - | 1.8 MB | 1.8 MB |
+| libmicrohttpd | 1.0.1 | 16.2 kB | 229.9 kB | 4.3 MB | 4.3 MB |
 
 <sub>Lower is better for all three. µHTTP is a freestanding static ELF; Mongoose and libmicrohttpd link a C runtime, and the latter a shared library.</sub>
 
@@ -112,21 +144,21 @@ Batch `20261225T162257Z` · 2 vCPU · QEMU Virtual CPU version 2.5+ · 1024 B st
 <!-- HEY_START -->
 ### Standard-client cross-check (`hey`)
 
-<p align="center"><img src="charts/0.3.0/hey.svg" alt="µHTTP vs Mongoose vs libmicrohttpd measured with hey" width="960"></p>
+<p align="center"><img src="charts/0.4.0/hey.svg" alt="µHTTP vs Mongoose vs libmicrohttpd measured with hey" width="960"></p>
 
-Batch `hey-20261225T162706Z` · external tool, no pipelining · medians of the repeats.
+Batch `hey-20261225T181704Z` · external tool, no pipelining · medians of the repeats.
 
 | Case | µHTTP | Mongoose | libmicrohttpd |
 |:-----|------:|---------:|--------------:|
-| keep-alive 1 connection | 16,518 req/s | 14,985 req/s | 14,683 req/s |
-| keep-alive 32 connections | 43,282 req/s | 44,503 req/s | 38,854 req/s |
-| close 32 connections | 14,044 req/s | 13,670 req/s | 12,513 req/s |
+| keep-alive 1 connection | 16,523 req/s | 14,957 req/s | 15,071 req/s |
+| keep-alive 32 connections | 43,461 req/s | 44,797 req/s | 40,888 req/s |
+| close 32 connections | 13,982 req/s | 14,218 req/s | 13,321 req/s |
 
 | p99 | µHTTP | Mongoose | libmicrohttpd |
 |:----|------:|---------:|--------------:|
 | keep-alive 1 connection | 0.10 ms | 0.10 ms | 0.10 ms |
-| keep-alive 32 connections | 1.60 ms | 1.70 ms | 1.80 ms |
-| close 32 connections | 4.10 ms | 4.70 ms | 4.70 ms |
+| keep-alive 32 connections | 1.60 ms | 1.60 ms | 1.70 ms |
+| close 32 connections | 4.20 ms | 4.60 ms | 4.30 ms |
 
 <sub>External sanity check with `hey`; it does not pipeline, so only these cases are comparable. req/s: higher is better; latency: lower is better. Host-specific, like the rest of this file.</sub>
 <!-- HEY_END -->
@@ -154,6 +186,8 @@ label with `./benchmark/run.sh --print-version`.
 | `loadgen.c` | C epoll load generator; emits JSON with latency percentiles, CPU and RSS. |
 | `record.sh` | Start one server, run the load generator, append one CSV row. Shared by both tracks. |
 | `run.sh` | Build the current (or an older) revision and record a version-over-version run. |
+| `versions.sh` | Rebuild released commits and record the full release comparison. |
+| `versions.tsv` | Released version -> commit map used by `versions.sh`. |
 | `compare.sh` | Build and benchmark µHTTP, Mongoose and libmicrohttpd on the same host. |
 | `hey.sh` | External cross-check: same engines driven by the standard `hey` tool. |
 | `hey_record.py` | Parse a `hey` run into a `results.csv` row (tool=`hey`). |
@@ -186,6 +220,10 @@ label with `./benchmark/run.sh --print-version`.
 ./benchmark/compare.sh
 ./benchmark/compare.sh --quick --no-report        # 2s per case, no README
 ./benchmark/compare.sh --report                   # regenerate both READMEs
+
+# Rebuild every release and compare it with the current client
+./benchmark/versions.sh
+./benchmark/versions.sh --quick --report          # 2s per case, update READMEs
 
 # Standard-client cross-check with the external `hey` tool
 ./benchmark/hey.sh --duration 6 --repeats 3
