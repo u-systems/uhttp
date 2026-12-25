@@ -146,12 +146,12 @@ def median(vals):
 
 
 def fmt_int(v):
-    return "—" if v is None else f"{v:,.0f}"
+    return "-" if v is None else f"{v:,.0f}"
 
 
 def fmt_rps(v):
     if v is None:
-        return "—"
+        return "-"
     if v < 10:
         return f"{v:.2f}"
     if v < 100:
@@ -160,16 +160,16 @@ def fmt_rps(v):
 
 
 def fmt_ms(v):
-    return "—" if v is None else f"{v:.2f}"
+    return "-" if v is None else f"{v:.2f}"
 
 
 def fmt_cpu(v):
-    return "—" if v is None else f"{v:.2f}"
+    return "-" if v is None else f"{v:.2f}"
 
 
 def fmt_kb(v):
     if v is None:
-        return "—"
+        return "-"
     if v >= 1024:
         return f"{v / 1024:,.1f} MB"
     return f"{v:,.0f} kB"
@@ -177,7 +177,7 @@ def fmt_kb(v):
 
 def fmt_size(v):
     if v is None:
-        return "—"
+        return "-"
     if v >= 1024 * 1024:
         return f"{v / (1024 * 1024):,.1f} MB"
     return f"{v / 1024:,.1f} kB"
@@ -185,7 +185,7 @@ def fmt_size(v):
 
 def fmt_delta(prev, cur):
     if prev is None or cur is None or prev <= 0:
-        return "—"
+        return "-"
     ratio = cur / prev
     pct = (ratio - 1.0) * 100.0
     if abs(pct) >= 1000.0:
@@ -195,7 +195,7 @@ def fmt_delta(prev, cur):
 
 def fmt_pct(x):
     if x is None:
-        return "—"
+        return "-"
     if abs(x) < 10:
         return f"{x:+.1f}%"
     return f"{x:+.0f}%"
@@ -614,8 +614,8 @@ def render_version_table(series, current_version, limit):
             else f"{fmt_rps(v['rps'])} req/s"
         )
         commit = f"`{esc(short_commit(v['commit']))}`" if v["commit"] else "`*`"
-        d_rps = fmt_delta(prev["rps"], v["rps"]) if prev else "—"
-        d_p99 = fmt_delta(prev["p99"], v["p99"]) if prev else "—"
+        d_rps = fmt_delta(prev["rps"], v["rps"]) if prev else "-"
+        d_p99 = fmt_delta(prev["p99"], v["p99"]) if prev else "-"
         lines.append(
             f"| {name} | {commit} | {rps} | {d_rps} | {fmt_ms(v['p95'])} ms | "
             f"{fmt_ms(v['p99'])} ms | {d_p99} | {fmt_kb(v['rss_peak'])} | "
@@ -695,7 +695,7 @@ def render_history(rows, target, tool, limit):
     deltas = []
     prev = None
     for e in entries:
-        deltas.append(fmt_delta(prev["rps"], e["rps"]) if prev else "—")
+        deltas.append(fmt_delta(prev["rps"], e["rps"]) if prev else "-")
         prev = e
 
     for idx in range(len(entries) - 1, -1, -1):
@@ -758,7 +758,7 @@ def render_comparison(rows, batch):
             f"{fmt_ms(r['p99'])} | {fmt_ms(r['p999'])} | "
             f"{fmt_cpu(r['cpu'])} | "
             f"{fmt_kb(r['rss'])} | {fmt_size(r['binary_bytes'])} | "
-            f"{fmt_size(r['lib_bytes']) if (r['lib_bytes'] or 0) > 0 else '—'} | "
+            f"{fmt_size(r['lib_bytes']) if (r['lib_bytes'] or 0) > 0 else '-'} | "
             f"{fmt_int(r['errors'])} |"
         )
     lines.append("")
@@ -766,7 +766,7 @@ def render_comparison(rows, batch):
         "<sub>Server CPU seconds during the measured window (can exceed the "
         "wall-clock duration with multiple workers). RSS is the summed resident "
         "set of the server process group from /proc. Bin/Lib are file sizes; "
-        "libc is not counted. `—` means the engine is statically linked or the "
+        "libc is not counted. `-` means the engine is statically linked or the "
         "field was not recorded. req/s: higher is better; p50..p99.9, CPU, RSS "
         "and size: lower is better.</sub>"
     )
@@ -789,7 +789,7 @@ def render_comparison(rows, batch):
         lines.append(
             f"| {ENGINE_NAME.get(r['target'], r['target'])} | "
             f"{esc(r['version'])} | {fmt_size(r['binary_bytes'])} | "
-            f"{fmt_size(r['lib_bytes']) if (r['lib_bytes'] or 0) > 0 else '—'} | "
+            f"{fmt_size(r['lib_bytes']) if (r['lib_bytes'] or 0) > 0 else '-'} | "
             f"{fmt_kb(median([x.get('rss_idle') for x in same]))} | "
             f"{fmt_kb(r['rss'])} |"
         )
@@ -853,7 +853,7 @@ def render_compare_summary(rows, batch):
         cells = []
         for t in ("uhttp", "mongoose", "libmicrohttpd"):
             r = by_case[label][t]
-            cells.append(f"{fmt_rps(r['rps'])} req/s" if r else "—")
+            cells.append(f"{fmt_rps(r['rps'])} req/s" if r else "-")
         lines.append(f"| {label} | " + " | ".join(cells) + " |")
 
     lines.append("")
@@ -871,7 +871,7 @@ def render_compare_summary(rows, batch):
         cells = []
         for t in ("uhttp", "mongoose", "libmicrohttpd"):
             r = by_case[label][t]
-            cells.append(f"{fmt_ms(r['p99'])} ms" if r else "—")
+            cells.append(f"{fmt_ms(r['p99'])} ms" if r else "-")
         lines.append(f"| {label} | " + " | ".join(cells) + " |")
 
     lines.append("")
@@ -894,11 +894,11 @@ def render_compare_summary(rows, batch):
         for t in ("uhttp", "mongoose", "libmicrohttpd"):
             r = find_case(agg, t, "keepalive-c32-p1")
             if not r:
-                cells.append("—")
+                cells.append("-")
             elif key == "rss":
                 cells.append(fmt_kb(r["rss"]))
             elif not r[key]:
-                cells.append("—")
+                cells.append("-")
             else:
                 cells.append(fmt_size(r[key]))
         lines.append(f"| {label} | " + " | ".join(cells) + " |")
@@ -1275,7 +1275,7 @@ def render_hey_section(rows, batch):
         cells = []
         for e in ENGINE_ORDER:
             d = agg.get((e, mode, conns))
-            cells.append(f"{fmt_rps(d['rps'])} req/s" if d else "—")
+            cells.append(f"{fmt_rps(d['rps'])} req/s" if d else "-")
         lines.append(f"| {hey_case_label(mode, conns)} | " + " | ".join(cells) + " |")
     lines.append("")
     lines.append("| p99 | µHTTP | Mongoose | libmicrohttpd |")
@@ -1284,7 +1284,7 @@ def render_hey_section(rows, batch):
         cells = []
         for e in ENGINE_ORDER:
             d = agg.get((e, mode, conns))
-            cells.append(f"{fmt_ms(d['p99'])} ms" if d else "—")
+            cells.append(f"{fmt_ms(d['p99'])} ms" if d else "-")
         lines.append(f"| {hey_case_label(mode, conns)} | " + " | ".join(cells) + " |")
     lines.append("")
     lines.append(
@@ -1522,7 +1522,7 @@ def main():
             ("p99 latency (lower is better)", "ms", build_hey_groups(hey_agg, "p99")),
         ],
         legend,
-        "µHTTP vs Mongoose vs libmicrohttpd — hey cross-check",
+        "µHTTP vs Mongoose vs libmicrohttpd - hey cross-check",
     )
     out_dir = os.path.join(args.charts_dir, CHART_SUBDIR) if CHART_SUBDIR else args.charts_dir
     os.makedirs(out_dir, exist_ok=True)

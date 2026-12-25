@@ -2,9 +2,9 @@
 
 Two benchmark tracks share one C load generator and one CSV format:
 
-- **Version over version** (`run.sh`) — the same engine at different commits and
+- **Version over version** (`run.sh`) - the same engine at different commits and
   minor versions, so the deltas are meaningful.
-- **Cross-engine** (`compare.sh`) — µHTTP against Mongoose 7.24 and GNU
+- **Cross-engine** (`compare.sh`) - µHTTP against Mongoose 7.24 and GNU
   libmicrohttpd 1.0.1 on the same host, with one event loop / one worker each.
 
 The load generator is a single self-contained C program
@@ -17,14 +17,14 @@ also fetches the two libraries with `benchmark/third_party/fetch.sh`.
 
 Each run drives HTTP/1.1 traffic against a static file and records:
 
-- **Throughput** — successful requests per second
-- **Latency** — average, min, p50, p90, p95, p99, p99.9, max, standard deviation
+- **Throughput** - successful requests per second
+- **Latency** - average, min, p50, p90, p95, p99, p99.9, max, standard deviation
   (in milliseconds, one sample per completed request)
-- **Server CPU** — user, system and total seconds for the server process group,
+- **Server CPU** - user, system and total seconds for the server process group,
   sampled from `/proc/<pgid>/stat`
-- **Footprint** — idle and peak resident set size from `/proc/<pgid>/statm`,
+- **Footprint** - idle and peak resident set size from `/proc/<pgid>/statm`,
   plus the server binary and shared-library sizes
-- **Errors** — failed/refused/reset connections and malformed responses
+- **Errors** - failed/refused/reset connections and malformed responses
 
 `--mode keepalive` reuses connections and can pipeline requests; `--mode close`
 opens and closes a connection per request. The default workload is keep-alive
@@ -40,12 +40,13 @@ batches are reported separately and never mixed into the version table.
 <!-- BENCHMARK_HISTORY_START -->
 ### Results by commit
 
-<p align="center"><img src="charts/0.2.0/versions-all.svg" alt="µHTTP throughput and p99 latency by commit" width="880"></p>
+<p align="center"><img src="charts/0.3.0/versions-all.svg" alt="µHTTP throughput and p99 latency by commit" width="880"></p>
 
 | Commit | Version | Throughput | Δ | p50 | p95 | p99 | RSS peak | Errors | Runs | Date |
 |:-------|:--------|-----------:|--:|----:|----:|----:|--------:|-------:|-----:|:-----|
-| `*` | v0.2.0 | 95,105 req/s | +33.3% | 0.33 ms | 0.71 ms | 0.97 ms | 176 kB | 0 | 3 | 2026-12-20 |
-| `031a22f` | v0.1.0 | 71,349 req/s | — | 0.42 ms | 0.68 ms | 1.54 ms | 176 kB | 0 | 3 | 2026-12-15 |
+| `*` | v0.3.0 | 143,166 req/s | +50.5% | 0.19 ms | 0.48 ms | 0.66 ms | 424 kB | 0 | 3 | 2026-12-25 |
+| `6d5467d` | v0.2.0 | 95,105 req/s | +33.3% | 0.33 ms | 0.71 ms | 0.97 ms | 176 kB | 0 | 3 | 2026-12-20 |
+| `031a22f` | v0.1.0 | 71,349 req/s | - | 0.42 ms | 0.68 ms | 1.54 ms | 176 kB | 0 | 3 | 2026-12-15 |
 
 <sub>Median per (version, commit), standard runs only. Δ compares each row with the previous version/commit. Throughput: higher is better; p50, p95, p99, RSS: lower is better. A `*` marks an uncommitted working tree. CPU and RSS are server-only; the client's CPU is recorded in the CSV.</sub>
 <!-- BENCHMARK_HISTORY_END -->
@@ -54,37 +55,37 @@ batches are reported separately and never mixed into the version table.
 <!-- COMPARISON_START -->
 ### Cross-engine comparison
 
-<p align="center"><img src="charts/0.2.0/compare-all.svg" alt="µHTTP vs Mongoose vs libmicrohttpd throughput and p99" width="960"></p>
+<p align="center"><img src="charts/0.3.0/compare-all.svg" alt="µHTTP vs Mongoose vs libmicrohttpd throughput and p99" width="960"></p>
 
-Batch `compare-nodelay` · 2 vCPU · QEMU Virtual CPU version 2.5+ · 1024 B static file · medians of the repeats.
+Batch `20261225T162257Z` · 2 vCPU · QEMU Virtual CPU version 2.5+ · 1024 B static file · medians of the repeats.
 
 | Engine | Case | req/s | p50 | p90 | p95 | p99 | p99.9 | CPU s | RSS peak | Bin | Lib | Errors |
 |:-------|:-----|------:|----:|----:|----:|----:|------:|------:|--------:|----:|----:|-------:|
-| µHTTP | 1 worker, keep-alive, 1 conn, p1 | 32,663 | 0.02 | 0.03 | 0.03 | 0.04 | 0.52 | 2.48 | 28 kB | 6.3 kB | — | 0 |
-| µHTTP | 4 workers, keep-alive, 32 conns, p1 | 92,352 | 0.32 | 0.61 | 0.70 | 0.97 | 1.49 | 4.82 | 172 kB | 6.3 kB | — | 0 |
-| µHTTP | 1 worker, keep-alive, 32 conns, p1 | 102,950 | 0.29 | 0.34 | 0.51 | 0.92 | 1.54 | 4.78 | 92 kB | 6.3 kB | — | 0 |
-| µHTTP | 1 worker, keep-alive, 32 conns, p16 | 113,713 | 4.31 | 4.58 | 5.30 | 8.76 | 9.44 | 4.99 | 92 kB | 6.3 kB | — | 0 |
-| µHTTP | 1 worker, close, 32 conns, p1 | 37,754 | 0.40 | 0.65 | 0.73 | 1.23 | 1.97 | 3.68 | 92 kB | 6.3 kB | — | 0 |
-| Mongoose | 1 event loop, keep-alive, 1 conn, p1 | 27,762 | 0.03 | 0.03 | 0.04 | 0.05 | 0.53 | 2.80 | 1.8 MB | 180.6 kB | — | 0 |
-| Mongoose | 1 event loop, keep-alive, 32 conns, p1 | 93,337 | 0.32 | 0.37 | 0.46 | 0.90 | 1.43 | 4.84 | 2.8 MB | 180.6 kB | — | 0 |
-| Mongoose | 1 event loop, keep-alive, 32 conns, p16 | 59,570 | 3.10 | 5.40 | 5.71 | 6.04 | 8.14 | 3.35 | 2.8 MB | 180.6 kB | — | 0 |
-| Mongoose | 1 event loop, close, 32 conns, p1 | 24,397 | 1.26 | 1.38 | 1.57 | 2.05 | 2.87 | 4.90 | 2.8 MB | 180.6 kB | — | 0 |
-| libmicrohttpd | internal thread, keep-alive, 1 conn, p1 | 27,851 | 0.03 | 0.03 | 0.04 | 0.05 | 0.62 | 3.00 | 4.3 MB | 16.2 kB | 229.9 kB | 0 |
-| libmicrohttpd | internal thread, keep-alive, 32 conns, p1 | 76,358 | 0.41 | 0.44 | 0.46 | 0.98 | 1.46 | 4.87 | 5.4 MB | 16.2 kB | 229.9 kB | 0 |
-| libmicrohttpd | internal thread, keep-alive, 32 conns, p16 | 71,485 | 3.83 | 6.71 | 7.08 | 7.58 | 8.25 | 4.99 | 5.5 MB | 16.2 kB | 229.9 kB | 0 |
-| libmicrohttpd | internal thread, close, 32 conns, p1 | 38,359 | 0.45 | 0.66 | 0.76 | 1.36 | 1.99 | 4.33 | 5.2 MB | 16.2 kB | 229.9 kB | 0 |
+| µHTTP | 1 worker, keep-alive, 1 conn, p1 | 35,020 | 0.02 | 0.03 | 0.03 | 0.04 | 0.48 | 2.35 | 80 kB | 8.8 kB | - | 0 |
+| µHTTP | 4 workers, keep-alive, 32 conns, p1 | 131,844 | 0.22 | 0.43 | 0.51 | 0.72 | 1.50 | 4.75 | 424 kB | 8.8 kB | - | 0 |
+| µHTTP | 1 worker, keep-alive, 32 conns, p1 | 192,806 | 0.15 | 0.17 | 0.18 | 0.57 | 1.25 | 4.78 | 208 kB | 8.8 kB | - | 0 |
+| µHTTP | 1 worker, keep-alive, 32 conns, p16 | 172,445 | 1.59 | 2.81 | 2.97 | 3.29 | 4.68 | 4.97 | 212 kB | 8.8 kB | - | 0 |
+| µHTTP | 1 worker, close, 32 conns, p1 | 38,827 | 0.42 | 0.57 | 0.64 | 1.12 | 1.78 | 3.05 | 208 kB | 8.8 kB | - | 0 |
+| Mongoose | 1 event loop, keep-alive, 1 conn, p1 | 29,116 | 0.03 | 0.03 | 0.04 | 0.04 | 0.50 | 2.86 | 1.8 MB | 180.6 kB | - | 0 |
+| Mongoose | 1 event loop, keep-alive, 32 conns, p1 | 97,881 | 0.31 | 0.34 | 0.41 | 0.82 | 1.35 | 4.85 | 2.7 MB | 180.6 kB | - | 0 |
+| Mongoose | 1 event loop, keep-alive, 32 conns, p16 | 88,031 | 3.11 | 5.40 | 5.70 | 6.20 | 6.86 | 4.99 | 2.8 MB | 180.6 kB | - | 0 |
+| Mongoose | 1 event loop, close, 32 conns, p1 | 24,866 | 1.23 | 1.36 | 1.51 | 1.94 | 2.53 | 4.90 | 2.9 MB | 180.6 kB | - | 0 |
+| libmicrohttpd | internal thread, keep-alive, 1 conn, p1 | 28,718 | 0.03 | 0.03 | 0.04 | 0.05 | 0.57 | 3.07 | 4.3 MB | 16.2 kB | 229.9 kB | 0 |
+| libmicrohttpd | internal thread, keep-alive, 32 conns, p1 | 71,240 | 0.42 | 0.50 | 0.54 | 1.08 | 1.53 | 4.86 | 5.3 MB | 16.2 kB | 229.9 kB | 0 |
+| libmicrohttpd | internal thread, keep-alive, 32 conns, p16 | 72,675 | 3.80 | 6.63 | 7.03 | 7.61 | 8.45 | 4.98 | 5.4 MB | 16.2 kB | 229.9 kB | 0 |
+| libmicrohttpd | internal thread, close, 32 conns, p1 | 40,909 | 0.42 | 0.59 | 0.68 | 1.20 | 1.88 | 4.42 | 5.2 MB | 16.2 kB | 229.9 kB | 0 |
 
-<sub>Server CPU seconds during the measured window (can exceed the wall-clock duration with multiple workers). RSS is the summed resident set of the server process group from /proc. Bin/Lib are file sizes; libc is not counted. `—` means the engine is statically linked or the field was not recorded. req/s: higher is better; p50..p99.9, CPU, RSS and size: lower is better.</sub>
+<sub>Server CPU seconds during the measured window (can exceed the wall-clock duration with multiple workers). RSS is the summed resident set of the server process group from /proc. Bin/Lib are file sizes; libc is not counted. `-` means the engine is statically linked or the field was not recorded. req/s: higher is better; p50..p99.9, CPU, RSS and size: lower is better.</sub>
 
 #### Footprint
 
-<p align="center"><img src="charts/0.2.0/footprint.svg" alt="µHTTP vs Mongoose vs libmicrohttpd footprint" width="960"></p>
+<p align="center"><img src="charts/0.3.0/footprint.svg" alt="µHTTP vs Mongoose vs libmicrohttpd footprint" width="960"></p>
 
 | Engine | Version | Binary | Shared lib | RSS idle | RSS peak |
 |:-------|:--------|-------:|-----------:|---------:|---------:|
-| µHTTP | 0.2.0 | 6.3 kB | — | 24 kB | 28 kB |
-| Mongoose | 7.24 | 180.6 kB | — | 1.8 MB | 1.8 MB |
-| libmicrohttpd | 1.0.1 | 16.2 kB | 229.9 kB | 4.3 MB | 4.3 MB |
+| µHTTP | 0.3.0 | 8.8 kB | - | 68 kB | 80 kB |
+| Mongoose | 7.24 | 180.6 kB | - | 1.7 MB | 1.8 MB |
+| libmicrohttpd | 1.0.1 | 16.2 kB | 229.9 kB | 4.2 MB | 4.3 MB |
 
 <sub>Lower is better for all three. µHTTP is a freestanding static ELF; Mongoose and libmicrohttpd link a C runtime, and the latter a shared library.</sub>
 
@@ -111,21 +112,21 @@ Batch `compare-nodelay` · 2 vCPU · QEMU Virtual CPU version 2.5+ · 1024 B sta
 <!-- HEY_START -->
 ### Standard-client cross-check (`hey`)
 
-<p align="center"><img src="charts/0.2.0/hey.svg" alt="µHTTP vs Mongoose vs libmicrohttpd measured with hey" width="960"></p>
+<p align="center"><img src="charts/0.3.0/hey.svg" alt="µHTTP vs Mongoose vs libmicrohttpd measured with hey" width="960"></p>
 
-Batch `hey-0.2.0` · external tool, no pipelining · medians of the repeats.
+Batch `hey-20261225T162706Z` · external tool, no pipelining · medians of the repeats.
 
 | Case | µHTTP | Mongoose | libmicrohttpd |
 |:-----|------:|---------:|--------------:|
-| keep-alive 1 connection | 15,502 req/s | 14,635 req/s | 14,649 req/s |
-| keep-alive 32 connections | 39,904 req/s | 43,306 req/s | 40,768 req/s |
-| close 32 connections | 13,061 req/s | 14,625 req/s | 13,078 req/s |
+| keep-alive 1 connection | 16,518 req/s | 14,985 req/s | 14,683 req/s |
+| keep-alive 32 connections | 43,282 req/s | 44,503 req/s | 38,854 req/s |
+| close 32 connections | 14,044 req/s | 13,670 req/s | 12,513 req/s |
 
 | p99 | µHTTP | Mongoose | libmicrohttpd |
 |:----|------:|---------:|--------------:|
 | keep-alive 1 connection | 0.10 ms | 0.10 ms | 0.10 ms |
-| keep-alive 32 connections | 1.70 ms | 1.70 ms | 1.60 ms |
-| close 32 connections | 4.40 ms | 4.20 ms | 4.50 ms |
+| keep-alive 32 connections | 1.60 ms | 1.70 ms | 1.80 ms |
+| close 32 connections | 4.10 ms | 4.70 ms | 4.70 ms |
 
 <sub>External sanity check with `hey`; it does not pipeline, so only these cases are comparable. req/s: higher is better; latency: lower is better. Host-specific, like the rest of this file.</sub>
 <!-- HEY_END -->

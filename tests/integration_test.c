@@ -415,6 +415,83 @@ static void test_split_request(int port)
     close(fd);
 }
 
+
+static void test_large_file(int port)
+{
+    char path[] = "/tmp/uhttp-large-XXXXXX";
+    int fd = mkstemp(path);
+    check(fd >= 0, "large temp file created");
+    if (fd < 0)
+        return;
+
+    const size_t size = 10000;
+    char *data = malloc(size);
+    char *resp = malloc(size + 4096);
+    if (!data || !resp) {
+        check(false, "large file buffers allocated");
+        free(data);
+        free(resp);
+        close(fd);
+        unlink(path);
+        return;
+    }
+    for (size_t i = 0; i < size; i++)
+        data[i] = (char)((i * 37 + 11) & 0xff);
+    size_t written = 0;
+    while (written < size) {
+        ssize_t w = write(fd, data + written, size - written);
+        if (w <= 0)
+            break;
+        written += (size_t)w;
+    }
+    close(fd);
+    check(written == size, "large temp file written");
+
+    char req[256];
+    snprintf(req, sizeof(req),
+             "GET %s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", path);
+    ssize_t n = request_once(port, req, resp, size + 4096);
+    const char *body = body_of(resp, n);
+    size_t body_len = body ? (size_t)((resp + n) - body) : 0;
+    check(status_is(resp, n, "HTTP/1.1 200 OK") &&
+              body_len == size && memcmp(body, data, size) == 0,
+          "large file body matches across async chunks (got %zu)", body_len);
+
+    int cfd = connect_to(port, 3000);
+    check(cfd >= 0, "large keep-alive connection opened");
+    if (cfd >= 0) {
+        reader_t rd;
+        reader_init(&rd, cfd);
+        char rbuf[BUF_CAP];
+        const char *ka =
+            "GET /etc/hostname HTTP/1.1\r\nHost: x\r\n\r\n";
+        check(send_all(cfd, ka, strlen(ka)), "large keep-alive first sent");
+        ssize_t n1 = reader_next(&rd, rbuf, sizeof(rbuf));
+        check(status_is(rbuf, n1, "HTTP/1.1 200 OK"),
+              "request before large keep-alive served");
+        snprintf(req, sizeof(req),
+                 "GET %s HTTP/1.1\r\nHost: x\r\n\r\n", path);
+        check(send_all(cfd, req, strlen(req)), "large keep-alive second sent");
+        ssize_t n2 = reader_next(&rd, rbuf, sizeof(rbuf));
+        const char *b2 = body_of(rbuf, n2);
+        size_t l2 = b2 ? (size_t)((rbuf + n2) - b2) : 0;
+        check(status_is(rbuf, n2, "HTTP/1.1 200 OK") &&
+                  l2 == size && memcmp(b2, data, size) == 0,
+              "large keep-alive body matches (got %zu)", l2);
+        const char *last =
+            "GET /etc/hostname HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
+        check(send_all(cfd, last, strlen(last)), "large keep-alive close sent");
+        ssize_t n3 = reader_next(&rd, rbuf, sizeof(rbuf));
+        check(status_is(rbuf, n3, "HTTP/1.1 200 OK"),
+              "request after large keep-alive served");
+        close(cfd);
+    }
+
+    free(data);
+    free(resp);
+    unlink(path);
+}
+
 static void test_idle_does_not_block(int port)
 {
     int idle = connect_to(port, 3000);
@@ -467,6 +544,7 @@ int main(int argc, char **argv)
     test_pipelining(port);
     test_split_request(port);
     test_idle_does_not_block(port);
+    test_large_file(port);
 
     stop_server(pid);
     printf("  %d passed, %d failed\n", g_pass, g_fail);
