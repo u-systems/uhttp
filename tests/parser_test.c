@@ -2,7 +2,7 @@
  * parser_test.c - unit tests for uhttp's zero-copy HTTP request parser.
  *
  * The parser (http_read_request) reads bytes off a file descriptor, so we
- * feed it a socketpair() and inspect the resulting 64-byte http_request
+ * feed it a socketpair() and inspect the resulting 128-byte http_request
  * struct. This exercises the real assembly code path, not a reimplementation.
  *
  * Build (see run_tests.sh):
@@ -30,7 +30,8 @@ extern uint64_t http_read_request(void *req, char *wire, int fd);
 #define REQ_OFF_BODY_LEN   40
 #define REQ_OFF_BODY_OFF   44
 #define REQ_OFF_CLIENT_FD  56
-#define HTTP_REQ_SIZE      64
+#define REQ_OFF_HEADERS_OFF 60
+#define HTTP_REQ_SIZE      128
 
 /* Flag bits (must match uhttp.s) */
 #define M_GET              (1ULL << 0)
@@ -56,12 +57,16 @@ extern uint64_t http_read_request(void *req, char *wire, int fd);
 #define F_CT_MULTIPART     (1ULL << 31)
 #define F_CT_OCTET         (1ULL << 32)
 #define F_CT_TEXT          (1ULL << 33)
+#define F_ERR_NO_HOST      (1ULL << 34)
+#define F_ERR_UNSUPPORTED_TE (1ULL << 35)
 #define F_ERR_BAD_URI      (1ULL << 36)
 #define F_ERR_BODY_LARGE   (1ULL << 37)
 #define F_ERR_BAD_VERSION  (1ULL << 38)
 #define F_ERR_SMUGGLING    (1ULL << 39)
 #define F_ERR_HDR_LIMIT    (1ULL << 40)
 #define F_ERR_MULTI_HOST   (1ULL << 41)
+#define F_ERR_INVALID_CHR  (1ULL << 42)
+#define F_ERR_BAD_LENGTH   (1ULL << 43)
 #define F_HAS_QUERY        (1ULL << 46)
 #define F_BR               (1ULL << 51)
 #define F_ZSTD             (1ULL << 52)
@@ -133,6 +138,7 @@ static void test_methods_and_uri(void) {
     CHECK_FLAG(f, F_KEEPALIVE);
     CHECK_FLAG(f, F_HAS_HOST);
     CHECK_FLAG(f, F_PATH_ROOT);
+    CHECK(get16(req, REQ_OFF_HEADERS_OFF) == 16);
     CHECK(get16(req, REQ_OFF_URI_LEN) == 1);
     CHECK(memcmp(wire + get16(req, REQ_OFF_URI_OFF), "/", 1) == 0);
     CHECK(get16(req, REQ_OFF_HOST_LEN) == 11);
@@ -264,10 +270,88 @@ static void test_security(void) {
     f = parse("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 4\r\n"
               "Transfer-Encoding: chunked\r\n\r\n", req, wire);
     CHECK_FLAG(f, F_ERR_SMUGGLING);
+    CHECK_FLAG(f, F_ERR_UNSUPPORTED_TE);
 
     f = parse("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5000\r\n\r\n",
               req, wire);
     CHECK_FLAG(f, F_ERR_BODY_LARGE);
+
+    /* Framing headers are case-insensitive and must match exactly. */
+    f = parse("POST /x HTTP/1.1\r\nhOsT: h\r\ncOnTeNt-LeNgTh: 5\r\n\r\nhello",
+              req, wire);
+    CHECK_FLAG(f, F_HAS_HOST);
+    CHECK_FLAG(f, F_HAS_BODY);
+    CHECK_NOFLAG(f, F_ERR_BAD_LENGTH);
+    CHECK_NOFLAG(f, F_ERR_SMUGGLING);
+    CHECK(get32(req, REQ_OFF_BODY_LEN) == 5);
+
+    f = parse("GET / HTTP/1.1\r\nhOsT: h\r\ncOnNeCtIoN: CLOSE\r\n\r\n",
+              req, wire);
+    CHECK_FLAG(f, F_HAS_HOST);
+    CHECK_FLAG(f, F_CLOSE);
+
+    f = parse("GET / HTTP/1.1\r\n\r\n", req, wire);
+    CHECK_FLAG(f, F_ERR_NO_HOST);
+    CHECK(get16(req, REQ_OFF_HEADERS_OFF) == 16);
+
+    f = parse("GET / HTTP/1.1\r\nHost:\r\n\r\n", req, wire);
+    CHECK_FLAG(f, F_ERR_NO_HOST);
+
+    f = parse("GET / HTTP/1.0\r\n\r\n", req, wire);
+    CHECK_NOFLAG(f, F_ERR_NO_HOST);
+
+    f = parse("GET relative HTTP/1.1\r\nHost: h\r\n\r\n", req, wire);
+    CHECK_FLAG(f, F_ERR_BAD_URI);
+
+    f = parse("GET /bad\x01 HTTP/1.1\r\nHost: h\r\n\r\n", req, wire);
+    CHECK_FLAG(f, F_ERR_BAD_URI);
+
+    f = parse("GET / HTTP/1.1 x\r\nHost: h\r\n\r\n", req, wire);
+    CHECK_FLAG(f, F_ERR_BAD_VERSION);
+
+    f = parse("GET / HTTP/1.1\r\nHost: h\r\nX-Test: a\x01b\r\n\r\n",
+              req, wire);
+    CHECK_FLAG(f, F_ERR_INVALID_CHR);
+
+    f = parse("GET / HTTP/1.1\r\nHost: h\r\nUser-Agent: a\tb\r\n\r\n",
+              req, wire);
+    CHECK_NOFLAG(f, F_ERR_INVALID_CHR);
+
+    f = parse("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5 \r\n\r\nhello",
+              req, wire);
+    CHECK_FLAG(f, F_HAS_BODY);
+    CHECK_NOFLAG(f, F_ERR_BAD_LENGTH);
+    CHECK(get32(req, REQ_OFF_BODY_LEN) == 5);
+
+    f = parse("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5\r\n"
+              "Content-Length: 5\r\n\r\nhello", req, wire);
+    CHECK_FLAG(f, F_ERR_SMUGGLING);
+
+    f = parse("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: nope\r\n\r\n",
+              req, wire);
+    CHECK_FLAG(f, F_ERR_BAD_LENGTH);
+
+    f = parse("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: \r\n\r\n",
+              req, wire);
+    CHECK_FLAG(f, F_ERR_BAD_LENGTH);
+
+    f = parse("POST / HTTP/1.1\r\nHost: h\r\nContent-Length: 5x\r\n\r\nhello",
+              req, wire);
+    CHECK_FLAG(f, F_ERR_BAD_LENGTH);
+
+    f = parse("POST / HTTP/1.1\r\nHost: h\r\nContent-Lengthx: 5\r\n\r\nhello",
+              req, wire);
+    CHECK_NOFLAG(f, F_HAS_BODY);
+    CHECK_NOFLAG(f, F_ERR_BAD_LENGTH);
+
+    f = parse("POST / HTTP/1.1\r\nHost: h\r\n"
+              "tRaNsFeR-eNcOdInG: ChUnKeD\r\n\r\n", req, wire);
+    CHECK_FLAG(f, F_ERR_UNSUPPORTED_TE);
+    CHECK_NOFLAG(f, F_ERR_SMUGGLING);
+
+    f = parse("POST / HTTP/1.1\r\nHost: h\r\nTransfer-Encoding: gzip\r\n\r\n",
+              req, wire);
+    CHECK_FLAG(f, F_ERR_UNSUPPORTED_TE);
 
     f = parse("GET / HTTP/1.1\r\nHost: h\r\nConnection: close\r\n\r\n", req, wire);
     CHECK_FLAG(f, F_CLOSE);
