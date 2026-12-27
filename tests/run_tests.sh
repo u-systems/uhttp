@@ -7,6 +7,8 @@ TESTS="$ROOT/tests"
 BUILD="$(mktemp -d)"
 PORT="${UHTTP_TEST_PORT:-18099}"
 PORT_MW="${UHTTP_TEST_PORT_MW:-18100}"
+PORT_CAPI="${UHTTP_TEST_PORT_CAPI:-18101}"
+PORT_CAPI_MW=$((PORT_CAPI + 1))
 rc=0
 
 cleanup() {
@@ -49,6 +51,25 @@ ld -s -n --no-warn-rwx-segments -z noexecstack -o "$BUILD/server_mw" "$BUILD/ser
 
 echo "==> Running integration tests (multi-worker / SO_REUSEPORT)"
 if ! "$BUILD/integration_test" "$BUILD/server_mw" "$PORT_MW"; then
+    rc=1
+fi
+
+echo "==> Building C API test (library object with UHTTP_NO_START)"
+as --defsym UHTTP_NO_START=1 -o "$BUILD/uhttp_lib.o" "$ROOT/uhttp.s"
+gcc -O2 -Wall -Wextra -Werror -I"$ROOT/include" -o "$BUILD/c_api_test" \
+    "$TESTS/c_api_test.c" "$BUILD/uhttp_lib.o"
+gcc -O2 -Wall -Wextra -Werror -I"$ROOT/include" -o "$BUILD/hello_example" \
+    "$ROOT/examples/hello.c" "$BUILD/uhttp_lib.o"
+gcc -O2 -Wall -Wextra -Werror -I"$ROOT/include" -o "$BUILD/tour_example" \
+    "$ROOT/examples/tour.c" "$BUILD/uhttp_lib.o"
+
+echo "==> Running C API tests (1 worker)"
+if ! "$BUILD/c_api_test" "$PORT_CAPI" 1; then
+    rc=1
+fi
+
+echo "==> Running C API tests (2 workers)"
+if ! "$BUILD/c_api_test" "$PORT_CAPI_MW" 2; then
     rc=1
 fi
 

@@ -1,5 +1,9 @@
 server
 server.o
+uhttp.o
+libuhttp.a
+examples/hello
+examples/tour
 
 # Build artifacts
 *.o

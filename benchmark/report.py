@@ -10,7 +10,7 @@ version/history tables.
 It writes:
   - the minor-version table + chart in README.md
   - the compact cross-engine summary + chart in README.md
-  - the per-commit history and the full cross-engine table + chart in
+  - the per-version history and the full cross-engine table + chart in
     benchmark/README.md
   - committed SVGs under benchmark/charts/
 
@@ -316,7 +316,23 @@ def version_rows(rows, target, tool):
         and (host is None or (r["host_model"] or "unknown") == host)
     ]
     preferred = [r for r in base if r["label"].startswith("uhttp-version")]
-    return preferred or base
+    picked = preferred or base
+    # Keep each version's most recent standard worker configuration so a
+    # default-workload change (for example 4 -> 2 workers) does not blend two
+    # different setups into one median.
+    latest_ts = {}
+    latest_workers = {}
+    for r in picked:
+        ver = r["version"]
+        t = r["timestamp"]
+        if ver not in latest_ts or t > latest_ts[ver]:
+            latest_ts[ver] = t
+            latest_workers[ver] = r["workers"]
+    return [
+        r
+        for r in picked
+        if r["workers"] == latest_workers.get(r["version"], r["workers"])
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -413,16 +429,17 @@ def aggregate_commits(rows, target, tool):
     rows = version_rows(rows, target, tool)
     groups = {}
     for r in rows:
-        groups.setdefault((r["version"], r["commit"]), []).append(r)
+        groups.setdefault(r["version"], []).append(r)
 
     out = []
-    for (ver, commit), grp in groups.items():
+    for ver, grp in groups.items():
         dates = [r["timestamp"] for r in grp if r["timestamp"]]
+        latest = max(grp, key=lambda r: r["timestamp"]) if dates else grp[0]
         out.append(
             {
                 "version": ver,
                 "label": f"v{ver}",
-                "commit": commit,
+                "commit": latest["commit"],
                 "rps": median([r["rps"] for r in grp]) or 0.0,
                 "p99": median([r["p99"] for r in grp]) or 0.0,
                 "rss_peak": median([r["rss_peak"] for r in grp]),
@@ -620,6 +637,8 @@ def render_version_table(series, current_version, limit):
             else f"{fmt_rps(v['rps'])} req/s"
         )
         commit = f"`{esc(short_commit(v['commit']))}`" if v["commit"] else "`*`"
+        if is_cur:
+            commit = "`*`"
         d_rps = fmt_delta(prev["rps"], v["rps"]) if prev else "-"
         d_p99 = fmt_delta(prev["p99"], v["p99"]) if prev else "-"
         lines.append(
@@ -629,13 +648,13 @@ def render_version_table(series, current_version, limit):
         )
 
     conns = median([v["connections"] for v in shown]) if shown else None
-    workers = median([v["workers"] for v in shown]) if shown else None
+    workers = shown[0]["workers"] if shown else None
     tools = ",".join(sorted({v["tool"] for v in shown if v["tool"]}))
     now = _dt.datetime.now(_dt.timezone.utc).strftime("%Y-%m-%d")
     lines.append("")
     lines.append(
-        "Patch releases are grouped by minor version; per-commit changes and the "
-        "Mongoose/libmicrohttpd comparison are in "
+        "Patch releases are grouped by minor version; exact-version results and "
+        "the Mongoose/libmicrohttpd comparison are in "
         "[`benchmark/README.md`](benchmark/README.md)."
     )
     lines.append("")
@@ -654,22 +673,25 @@ def render_version_table(series, current_version, limit):
     return "\n".join(lines)
 
 
-def render_history(rows, target, tool, limit):
+def render_history(rows, target, tool, limit, current_version=None):
     rows = version_rows(rows, target, tool)
+    cur = semver_key(current_version)
+    cur_key = ("semver", cur[0], cur[1]) if cur else None
     groups = {}
     for r in rows:
-        groups.setdefault((r["version"], r["commit"]), []).append(r)
+        groups.setdefault(r["version"], []).append(r)
 
     entries = []
-    for (ver, commit), grp in groups.items():
+    for ver, grp in groups.items():
         dates = [r["timestamp"] for r in grp if r["timestamp"]]
         first = min(dates) if dates else ""
+        latest = max(grp, key=lambda r: r["timestamp"]) if dates else grp[0]
         k = semver_key(ver)
         rank = (0, k) if k else (1, (0, 0, 0))
         entries.append(
             {
                 "version": ver,
-                "commit": commit,
+                "commit": latest["commit"],
                 "rps": median([r["rps"] for r in grp]),
                 "p50": median([r["p50"] for r in grp]),
                 "p95": median([r["p95"] for r in grp]),
@@ -686,10 +708,10 @@ def render_history(rows, target, tool, limit):
     if limit > 0 and len(entries) > limit:
         entries = entries[-limit:]
 
-    lines = [HISTORY_START, "### Results by commit", ""]
+    lines = [HISTORY_START, "### Results by version", ""]
     lines.append(
         f'<p align="center"><img src="{bench_chart('versions-all.svg')}" '
-        'alt="µHTTP throughput and p99 latency by commit" width="880"></p>'
+        'alt="µHTTP throughput and p99 latency by version" width="880"></p>'
     )
     lines.append("")
     lines.append(
@@ -709,7 +731,16 @@ def render_history(rows, target, tool, limit):
     for idx in range(len(entries) - 1, -1, -1):
         e = entries[idx]
         d_rps = deltas[idx]
-        commit = f"`{esc(short_commit(e['commit']))}`" if e["commit"] else "`*`"
+        k = semver_key(e["version"])
+        is_cur = (
+            cur_key is not None
+            and k is not None
+            and norm_ver(e["version"]) == norm_ver(current_version)
+        )
+        if is_cur:
+            commit = "`*`"
+        else:
+            commit = f"`{esc(short_commit(e['commit']))}`" if e["commit"] else "`*`"
         date = (e["last_seen"] or "")[:10]
         lines.append(
             f"| {commit} | v{esc(e['version'])} | {fmt_rps(e['rps'])} req/s | "
@@ -719,11 +750,11 @@ def render_history(rows, target, tool, limit):
         )
     lines.append("")
     lines.append(
-        "<sub>Median per (version, commit), standard runs only. Δ compares each "
-        "row with the previous version/commit. Throughput: higher is better; "
-        "p50, p95, p99, RSS: lower is better. A `*` marks an uncommitted working "
-        "tree. CPU and RSS are server-only; the client's CPU is recorded in the "
-        "CSV.</sub>"
+        "<sub>Median per version, standard runs only. Δ compares each row "
+        "with the previous version. Throughput: higher is better; "
+        "p50, p95, p99, RSS: lower is better. A `*` marks the current, "
+        "unreleased version (measured from the working tree). CPU and RSS are "
+        "server-only; the client's CPU is recorded in the CSV.</sub>"
     )
     lines.append(HISTORY_END)
     return "\n".join(lines)
@@ -880,7 +911,10 @@ def versioncmp_versions(agg):
 
 
 def versioncmp_legend(vers):
-    palette = ["#4b5261", "#7a8290", "#ff9a5c", "#ff5a1f"]
+    palette = [
+        "#4b5261", "#7a8290", "#8f7a68", "#c78b5c",
+        "#ff9a5c", "#ff7a3d", "#ff5a1f",
+    ]
     n = len(vers)
     out = []
     for i, v in enumerate(vers):
@@ -938,7 +972,7 @@ def render_version_summary(rows, batch):
     lines.append("")
     lines.append("| Version | keep-alive 1 conn | keep-alive 32 conns | pipeline 16 | close 32 conns |")
     lines.append("|:--------|------------------:|--------------------:|------------:|---------------:|")
-    for v in vers:
+    for v in reversed(vers):
         cells = []
         for case in VERSIONCMP_CASES:
             d = agg.get((v, case))
@@ -947,7 +981,7 @@ def render_version_summary(rows, batch):
     lines.append("")
     lines.append("| p99 | keep-alive 1 conn | keep-alive 32 conns | pipeline 16 | close 32 conns |")
     lines.append("|:----|------------------:|--------------------:|------------:|---------------:|")
-    for v in vers:
+    for v in reversed(vers):
         cells = []
         for case in VERSIONCMP_CASES:
             d = agg.get((v, case))
@@ -955,12 +989,15 @@ def render_version_summary(rows, batch):
         lines.append(f"| v{v} | " + " | ".join(cells) + " |")
     lines.append("")
     lines.append(
-        "<sub>Every release is rebuilt from its own commit and re-measured "
-        "with the current load generator, so TCP_NODELAY / ACK behaviour "
-        "changes cannot flatter an old version. A `-` means the run stalled "
-        "below the 1000 req/s floor: v0.1.0 keep-alive stalls without the old "
-        "client's TCP_QUICKACK, which is where the historical 282k p16 figure "
-        "came from. Full p50/p90/p95/p99/p99.9, CPU, RSS and per-case detail: "
+        "<sub>This table is a controlled A/B: each release is rebuilt from its "
+        "own commit and re-measured in the same batch, on the same host, with "
+        "the same client, so the numbers reflect code differences rather than "
+        "changes in measurement conditions. It does not cap or normalize any "
+        "version. A `-` means the run stalled below the 1000 req/s floor and "
+        "was not recorded. The latest three versions are shown here; older "
+        "batches stay in the CSV. The minor-version table above uses the "
+        "already-recorded standard runs. Full p50/p90/p95/p99/p99.9, "
+        "CPU, RSS and per-case detail: "
         "[`benchmark/README.md`](benchmark/README.md).</sub>"
     )
     lines.append(VERSIONCMP_END)
@@ -995,7 +1032,7 @@ def render_version_comparison(rows, batch):
         "|:--------|:-----|------:|----:|----:|----:|----:|------:|------:|"
         "--------:|----:|-------:|"
     )
-    for v in vers:
+    for v in reversed(vers):
         for case in VERSIONCMP_CASES:
             d = agg.get((v, case))
             if not d:
@@ -1011,7 +1048,7 @@ def render_version_comparison(rows, batch):
     lines.append(
         "<sub>Every release is rebuilt from its own commit and driven by the "
         "same C load generator on the same host, one worker, server pinned to "
-        "CPU 0 and client to CPU 1. The standard 4-worker p1 numbers used for "
+        "CPU 0 and client to CPU 1. The standard p1 numbers used for "
         "the minor-version table are recorded separately by run.sh.</sub>"
     )
     lines.append(VERSIONCMP_FULL_END)
@@ -1670,7 +1707,8 @@ def main():
     commits = aggregate_commits(rows, args.target, args.tool)
 
     version_table = render_version_table(series, current, args.limit)
-    history = render_history(rows, args.target, args.tool, args.history_limit)
+    history = render_history(rows, args.target, args.tool, args.history_limit,
+                             current)
     comparison = render_comparison(rows, args.batch)
     summary = render_compare_summary(rows, args.batch)
     hey_section = render_hey_section(rows, args.batch)
@@ -1696,7 +1734,7 @@ def main():
         ),
         VERSIONS_ALL_CHART: render_version_chart(
             c_entries,
-            "µHTTP throughput and p99 latency by commit",
+            "µHTTP throughput and p99 latency by version",
             c_hi,
         ),
         COMPARE_CHART: render_compare_chart(

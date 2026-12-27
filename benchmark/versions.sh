@@ -2,15 +2,16 @@
 #
 # versions.sh - version-over-version comparison with the same C load generator.
 #
-# Builds each historical release from benchmark/versions.tsv plus the current
-# tree, then runs the four comparison workloads (keep-alive 1 conn, keep-alive
-# 32 conns, keep-alive 32 conns pipeline 16, close 32 conns) with one worker
-# and both server and client pinned, exactly like compare.sh does for the
-# libraries. Rows are recorded with label prefix "uhttp-vcmp-" so report.py can
-# render them separately from the standard version table.
+# Builds the current tree plus the two newest historical releases from
+# benchmark/versions.tsv (the latest three versions), then runs the four
+# comparison workloads (keep-alive 1 conn, keep-alive 32 conns, keep-alive 32
+# conns pipeline 16, close 32 conns) with one worker and both server and client
+# pinned, exactly like compare.sh does for the libraries. Rows are recorded
+# with label prefix "uhttp-vcmp-" so report.py can render them separately from
+# the standard version table.
 #
 # Usage:
-#   ./benchmark/versions.sh                 # record current + all listed versions
+#   ./benchmark/versions.sh                 # record current + latest two historical
 #   ./benchmark/versions.sh --report        # also regenerate the READMEs
 #   ./benchmark/versions.sh --duration 3 --warmup 1 --repeats 2
 #
@@ -70,8 +71,10 @@ head -c "$PAYLOAD_BYTES" /dev/zero | tr '\0' 'x' > "$PAYLOAD"
 CUR_VER="$(tr -d '[:space:]' < "$ROOT/VERSION" 2>/dev/null || echo 0.0.0)"
 CUR_REV="$(git -C "$ROOT" rev-parse --short HEAD 2>/dev/null || echo -)"
 
-# Resolve current + historical releases (skip duplicates of the current version).
+# Resolve current + the latest two historical releases (skip duplicates of the
+# current version). Never run more than three versions in one batch.
 ENTRIES=()
+HISTORY=()
 if [ ! -f "$VERSIONS_FILE" ]; then
     echo "versions.sh: missing $VERSIONS_FILE" >&2
     exit 2
@@ -81,8 +84,14 @@ while read -r ver rev _rest; do
     if [ "$ver" = "$CUR_VER" ]; then
         continue
     fi
-    ENTRIES+=("$ver"$'\t'"$rev")
+    HISTORY+=("$ver"$'\t'"$rev")
 done < "$VERSIONS_FILE"
+if [ "${#HISTORY[@]}" -gt 2 ]; then
+    HISTORY=("${HISTORY[@]: -2}")
+fi
+for entry in "${HISTORY[@]}"; do
+    ENTRIES+=("$entry")
+done
 ENTRIES+=("$CUR_VER"$'\t'"$CUR_REV")
 
 echo "==> Version comparison on a $(nproc 2>/dev/null || echo 1)-CPU host, ${DURATION}s per case, batch $BATCH"
@@ -103,7 +112,9 @@ PORT="$BASE_PORT"
 build_uhttp() {
     local ver="$1" rev="$2" port="$3" out="$4"
     local src="$BUILD/src-$ver.s" obj="$BUILD/uhttp-$ver.o"
-    if ! git -C "$ROOT" show "$rev:uhttp.s" > "$src" 2>/dev/null; then
+    if [ "$ver" = "$CUR_VER" ]; then
+        cp "$ROOT/uhttp.s" "$src"
+    elif ! git -C "$ROOT" show "$rev:uhttp.s" > "$src" 2>/dev/null; then
         echo "versions.sh: cannot read uhttp.s at $rev for v$ver" >&2
         exit 1
     fi
@@ -154,5 +165,5 @@ done
 
 if [ "$REPORT" -eq 1 ]; then
     echo "==> Updating README tables"
-    python3 "$BENCH/report.py" --target uhttp --batch "$BATCH"
+    python3 "$BENCH/report.py" --target uhttp
 fi

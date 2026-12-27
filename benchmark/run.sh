@@ -12,6 +12,9 @@
 # Build & benchmark an older revision under its own version label:
 #   ./benchmark/run.sh --rev <git-rev> --version 0.0.0
 #
+# Profile the current working tree instead of recording a benchmark row:
+#   ./benchmark/run.sh --profile
+#
 # Common overrides (env or flags):
 #   PORT=18080 DURATION=10 WARMUP=2 CONNECTIONS=32 PIPELINE=1 WORKERS=4
 #
@@ -29,7 +32,7 @@ WARMUP="${WARMUP:-2}"
 CONNECTIONS="${CONNECTIONS:-32}"
 PIPELINE="${PIPELINE:-1}"
 MODE="${MODE:-keepalive}"
-WORKERS="${WORKERS:-4}"
+WORKERS="${WORKERS:-2}"
 TARGET="${TARGET:-uhttp}"
 PAYLOAD_BYTES="${PAYLOAD_BYTES:-1024}"
 LABEL="${LABEL:-}"
@@ -40,6 +43,7 @@ REV=""
 VERSION_LABEL=""
 REPORT=1
 PRINT_VERSION=0
+PROFILE=0
 PAYLOAD="/tmp/uhttp-bench-payload.txt"
 
 usage() {
@@ -65,6 +69,7 @@ Useful overrides (env or flags):
   --batch ID         group related runs in the report (default timestamp)
   --label NAME       label for this case (default derived)
   --no-report        record the row without regenerating README tables
+  --profile          profile the current working tree (no CSV row or report)
 USAGE
 }
 
@@ -87,10 +92,22 @@ while [ $# -gt 0 ]; do
         --report) REPORT=1; shift ;;
         --print-version) PRINT_VERSION=1; shift ;;
         --no-report) REPORT=0; shift ;;
+        --profile) PROFILE=1; shift ;;
         -h|--help) usage; exit 0 ;;
         *) echo "unknown argument: $1" >&2; exit 2 ;;
     esac
 done
+
+if [ "$PROFILE" -eq 1 ]; then
+    if [ -n "$REV" ]; then
+        echo "run.sh: --profile only supports the current working tree" >&2
+        exit 2
+    fi
+    exec "$BENCH/profile.sh" \
+        --port "$PORT" --duration "$DURATION" --warmup "$WARMUP" \
+        --connections "$CONNECTIONS" --pipeline "$PIPELINE" --mode "$MODE" \
+        --payload-bytes "$PAYLOAD_BYTES"
+fi
 
 mkdir -p "$BUILD" "$RAW_DIR" "$(dirname "$CSV")"
 head -c "$PAYLOAD_BYTES" /dev/zero | tr '\0' 'x' > "$PAYLOAD"

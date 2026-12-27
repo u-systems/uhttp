@@ -278,6 +278,70 @@ static void test_file_serving(int port)
           "served body matches file contents");
 }
 
+static void test_file_head(int port)
+{
+    char resp[BUF_CAP];
+    ssize_t n = request_once(
+        port,
+        "HEAD /etc/hostname HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        resp, sizeof(resp));
+    check(status_is(resp, n, "HTTP/1.1 200 OK"), "HEAD existing file -> 200");
+    check(contains_ci(resp, (size_t)n, "Content-Length:"),
+          "HEAD response carries Content-Length");
+
+    char expected[BUF_CAP];
+    FILE *fh = fopen("/etc/hostname", "rb");
+    size_t want = 0;
+    if (fh) {
+        want = fread(expected, 1, sizeof(expected), fh);
+        fclose(fh);
+    }
+    char cl[64];
+    snprintf(cl, sizeof cl, "Content-Length: %zu", want);
+    check(contains_ci(resp, (size_t)n, cl),
+          "HEAD Content-Length matches file size");
+
+    const char *body = body_of(resp, n);
+    size_t got = body ? (size_t)((resp + n) - body) : 0;
+    check(body && got == 0, "HEAD sends no body");
+}
+
+static void test_bad_framing(int port)
+{
+    char resp[BUF_CAP];
+    ssize_t n = request_once(
+        port,
+        "GET /etc/hostname HTTP/1.1\r\nConnection: close\r\n\r\n",
+        resp, sizeof(resp));
+    check(status_is(resp, n, "HTTP/1.1 400 Bad Request"),
+          "HTTP/1.1 without Host -> 400");
+
+    n = request_once(
+        port,
+        "POST /etc/hostname HTTP/1.1\r\nHost: x\r\n"
+        "Content-Length: nope\r\nConnection: close\r\n\r\n",
+        resp, sizeof(resp));
+    check(status_is(resp, n, "HTTP/1.1 400 Bad Request"),
+          "invalid Content-Length -> 400");
+
+    n = request_once(
+        port,
+        "POST /etc/hostname HTTP/1.1\r\nHost: x\r\n"
+        "Content-Length: 4\r\nContent-Length: 4\r\nConnection: close\r\n\r\n",
+        resp, sizeof(resp));
+    check(status_is(resp, n, "HTTP/1.1 400 Bad Request"),
+          "duplicate Content-Length -> 400");
+
+    n = request_once(
+        port,
+        "POST /etc/hostname HTTP/1.1\r\nHost: x\r\n"
+        "Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        "4\r\nabcd\r\n0\r\n\r\n",
+        resp, sizeof(resp));
+    check(status_is(resp, n, "HTTP/1.1 400 Bad Request"),
+          "chunked request rejected while unsupported");
+}
+
 static void test_not_found(int port)
 {
     char resp[BUF_CAP];
@@ -477,6 +541,40 @@ static void test_split_request(int port)
 }
 
 
+static void test_empty_file(int port)
+{
+    char path[] = "/tmp/uhttp-empty-XXXXXX";
+    int fd = mkstemp(path);
+    check(fd >= 0, "empty temp file created");
+    if (fd < 0)
+        return;
+    close(fd);
+
+    char req[256];
+    char resp[BUF_CAP];
+    snprintf(req, sizeof(req),
+             "GET %s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", path);
+    ssize_t n = request_once(port, req, resp, sizeof(resp));
+    const char *body = body_of(resp, n);
+    size_t body_len = body ? (size_t)((resp + n) - body) : 0;
+    check(status_is(resp, n, "HTTP/1.1 200 OK") &&
+              contains_ci(resp, (size_t)n, "Content-Length: 0") &&
+              body && body_len == 0,
+          "empty file -> 200 with zero-length body");
+
+    snprintf(req, sizeof(req),
+             "HEAD %s HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", path);
+    n = request_once(port, req, resp, sizeof(resp));
+    body = body_of(resp, n);
+    body_len = body ? (size_t)((resp + n) - body) : 0;
+    check(status_is(resp, n, "HTTP/1.1 200 OK") &&
+              contains_ci(resp, (size_t)n, "Content-Length: 0") &&
+              body && body_len == 0,
+          "HEAD empty file -> 200 with zero-length body");
+
+    unlink(path);
+}
+
 static void test_large_file(int port)
 {
     char path[] = "/tmp/uhttp-large-XXXXXX";
@@ -597,6 +695,8 @@ int main(int argc, char **argv)
     }
 
     test_file_serving(port);
+    test_file_head(port);
+    test_bad_framing(port);
     test_not_found(port);
     test_traversal(port);
     test_sequential(port);
@@ -607,6 +707,7 @@ int main(int argc, char **argv)
     test_pipeline_batch(port);
     test_split_request(port);
     test_idle_does_not_block(port);
+    test_empty_file(port);
     test_large_file(port);
 
     stop_server(pid);
